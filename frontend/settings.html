@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WayFinder Settings</title>
+    <link rel="stylesheet" href="settings.css">
+    <script type="module" src="settings.js"></script>
+</head>
+<body>
+    <div class="settings-app">
+        <!-- Sidebar Navigation -->
+        <aside class="sidebar">
+            <div class="brand">
+                <span class="logo">&gt; WF</span>
+                <span class="app-name">SETTINGS</span>
+            </div>
+            <nav class="nav">
+                <button class="nav-item active" data-page="animations" type="button">
+                    <span class="nav-tag">#anim</span>
+                    <span class="nav-label">Animations</span>
+                </button>
+                <button class="nav-item" data-page="crawler" type="button">
+                    <span class="nav-tag">#craw</span>
+                    <span class="nav-label">Crawler</span>
+                </button>
+                <button class="nav-item" data-page="general" type="button">
+                    <span class="nav-tag">#gen</span>
+                    <span class="nav-label">General</span>
+                </button>
+                <button class="nav-item" data-page="about" type="button">
+                    <span class="nav-tag">#info</span>
+                    <span class="nav-label">About</span>
+                </button>
+            </nav>
+            <div class="sidebar-footer">
+                <span class="schema-badge">CONFIG V2</span>
+            </div>
+        </aside>
+
+        <!-- Main Content Area -->
+        <main class="content">
+            <!-- Animations Section -->
+            <section data-page="animations" class="settings-section">
+                <header class="section-header">
+                    <h2>Animation Settings</h2>
+                    <p class="section-desc">Tune transitions, enter effects, stagger delay, and loading speeds.</p>
+                </header>
+
+                <div class="card">
+                    <div class="form-group toggle-group">
+                        <label class="toggle-container" for="anim-enabled">
+                            <input type="checkbox" id="anim-enabled" class="toggle-checkbox">
+                            <span class="toggle-box"></span>
+                            <span class="toggle-text">Enable UI animations</span>
+                        </label>
+                        <span class="field-hint">When disabled, launcher open/close and transitions execute instantly with 0ms duration.</span>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="anim-duration-range">Duration</label>
+                            <div class="unit-box">
+                                <input type="number" id="anim-duration-num" min="0" max="2000" step="10">
+                                <span>ms</span>
+                            </div>
+                        </div>
+                        <input type="range" id="anim-duration-range" min="0" max="2000" step="10">
+                        <span class="field-hint">Duration of sweep-in, sweep-out, and dropdown transitions (0–2000 ms).</span>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="anim-stagger-range">Row Stagger Delay</label>
+                            <div class="unit-box">
+                                <input type="number" id="anim-stagger-num" min="0" max="200" step="5">
+                                <span>ms</span>
+                            </div>
+                        </div>
+                        <input type="range" id="anim-stagger-range" min="0" max="200" step="5">
+                        <span class="field-hint">Sequential delay applied to each search result item entering the screen (0–200 ms).</span>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="anim-easing">Easing Curve</label>
+                        </div>
+                        <select id="anim-easing" class="pixel-select">
+                            <option value="ease-out">ease-out</option>
+                            <option value="ease-in-out">ease-in-out</option>
+                            <option value="ease">ease</option>
+                            <option value="linear">linear</option>
+                            <option value="cubic-bezier(0.22, 1, 0.36, 1)">cubic-bezier(0.22, 1, 0.36, 1) [Snappy]</option>
+                            <option value="steps(4)">steps(4) [Retro]</option>
+                        </select>
+                        <span class="field-hint">The velocity interpolation curve used for all launcher motion.</span>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="anim-loading-range">Min Loading Screen Time</label>
+                            <div class="unit-box">
+                                <input type="number" id="anim-loading-num" min="0" max="3000" step="50">
+                                <span>ms</span>
+                            </div>
+                        </div>
+                        <input type="range" id="anim-loading-range" min="0" max="3000" step="50">
+                        <span class="field-hint">Guarantees progress indicators remain legible and prevents rapid visual flashing (0–3000 ms).</span>
+                    </div>
+                </div>
+
+                <!-- Live Preview Box -->
+                <div class="preview-box">
+                    <div class="preview-header">
+                        <span class="preview-title">Live Motion Preview</span>
+                        <button id="btn-replay-preview" type="button" class="btn small">Replay Animation</button>
+                    </div>
+                    <div class="preview-viewport" id="preview-viewport">
+                        <div class="preview-launcher" id="preview-launcher">
+                            <div class="preview-search-bar">
+                                <span class="preview-prompt">&gt;</span>
+                                <span class="preview-chip">#fil</span>
+                                <span class="preview-input-text">project_notes</span>
+                            </div>
+                            <ul class="preview-results-list" id="preview-results-list">
+                                <li class="preview-item" style="--i:0">
+                                    <span class="preview-badge">.md</span>
+                                    <div class="preview-meta">
+                                        <span class="preview-heading">project_notes.md</span>
+                                        <span class="preview-sub">C:\dev\WayFinder</span>
+                                    </div>
+                                </li>
+                                <li class="preview-item" style="--i:1">
+                                    <span class="preview-badge">dir</span>
+                                    <div class="preview-meta">
+                                        <span class="preview-heading">project_assets</span>
+                                        <span class="preview-sub">C:\dev\WayFinder\assets</span>
+                                    </div>
+                                </li>
+                                <li class="preview-item" style="--i:2">
+                                    <span class="preview-badge">app</span>
+                                    <div class="preview-meta">
+                                        <span class="preview-heading">Project Manager</span>
+                                        <span class="preview-sub">Installed Desktop Application</span>
+                                    </div>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Crawler Section (Phase 3) -->
+            <section data-page="crawler" class="settings-section" hidden>
+                <header class="section-header">
+                    <h2>Crawler &amp; Index Scope</h2>
+                    <p class="section-desc">Configure start folders, file extensions, and directory exclusions.</p>
+                </header>
+
+                <!-- Reindex prompt notification -->
+                <div id="crawler-reindex-bar" class="notice-bar" hidden>
+                    <span>Crawler settings modified. Reindex required to apply changes to database.</span>
+                    <button id="btn-apply-reindex" class="btn primary small" type="button">Apply and Reindex</button>
+                </div>
+
+                <!-- Start Paths -->
+                <div class="card">
+                    <div class="card-header-row">
+                        <h3>Start Paths (Roots)</h3>
+                        <button id="btn-add-root" class="btn secondary small" type="button">+ Add Folder</button>
+                    </div>
+                    <p class="field-hint">Directories crawled into the database. If empty, defaults to your User Home directory.</p>
+                    <div id="roots-list" class="roots-list"></div>
+                </div>
+
+                <!-- Include Extensions -->
+                <div class="card">
+                    <h3>Included File Extensions</h3>
+                    <p class="field-hint">Extensions to index. Leave empty to index <b>all files</b> (except excluded extensions).</p>
+                    <div class="presets-row">
+                        <span class="presets-label">Presets:</span>
+                        <button class="btn-preset" data-preset="documents" type="button">+ Documents</button>
+                        <button class="btn-preset" data-preset="images" type="button">+ Images</button>
+                        <button class="btn-preset" data-preset="code" type="button">+ Code</button>
+                        <button class="btn-preset" data-preset="archives" type="button">+ Archives</button>
+                        <button class="btn-preset" data-preset="executables" type="button">+ Executables</button>
+                        <button class="btn-preset clear" data-preset="clear-include" type="button">Clear</button>
+                    </div>
+                    <div id="include-exts-chips" class="chips-container"></div>
+                    <div class="chip-add-row">
+                        <input type="text" id="input-add-include-ext" placeholder="e.g. pdf (no dot)" class="pixel-input small">
+                        <button id="btn-add-include-ext" class="btn secondary small" type="button">Add</button>
+                    </div>
+                </div>
+
+                <!-- Exclude Extensions -->
+                <div class="card">
+                    <h3>Excluded File Extensions</h3>
+                    <p class="field-hint">Never indexed into the database (binaries, system files, caches).</p>
+                    <div id="exclude-exts-chips" class="chips-container"></div>
+                    <div class="chip-add-row">
+                        <input type="text" id="input-add-exclude-ext" placeholder="e.g. tmp" class="pixel-input small">
+                        <button id="btn-add-exclude-ext" class="btn secondary small" type="button">Add</button>
+                    </div>
+                </div>
+
+                <!-- Excluded Folders -->
+                <div class="card">
+                    <h3>Excluded Folders</h3>
+                    <p class="field-hint">Directory names skipped everywhere during crawl and file watching.</p>
+                    <div id="exclude-dirs-chips" class="chips-container"></div>
+                    <div class="chip-add-row">
+                        <input type="text" id="input-add-exclude-dir" placeholder="e.g. node_modules" class="pixel-input small">
+                        <button id="btn-add-exclude-dir" class="btn secondary small" type="button">Add</button>
+                    </div>
+                </div>
+
+                <!-- Crawl Flags -->
+                <div class="card">
+                    <h3>Crawling Rules</h3>
+                    <div class="form-group toggle-group">
+                        <label class="toggle-container" for="crawler-include-hidden">
+                            <input type="checkbox" id="crawler-include-hidden" class="toggle-checkbox">
+                            <span class="toggle-box"></span>
+                            <span class="toggle-text">Index hidden files and directories</span>
+                        </label>
+                        <span class="field-hint">When unchecked, files with the Windows Hidden attribute are skipped.</span>
+                    </div>
+
+                    <div class="form-group toggle-group">
+                        <label class="toggle-container" for="crawler-follow-symlinks">
+                            <input type="checkbox" id="crawler-follow-symlinks" class="toggle-checkbox">
+                            <span class="toggle-box"></span>
+                            <span class="toggle-text">Follow symlinks and junctions</span>
+                        </label>
+                        <span class="field-hint">When unchecked, symlinks and junctions are listed without descending into targets.</span>
+                    </div>
+
+                    <div class="form-group toggle-group">
+                        <label class="toggle-container" for="crawler-watcher-enabled">
+                            <input type="checkbox" id="crawler-watcher-enabled" class="toggle-checkbox">
+                            <span class="toggle-box"></span>
+                            <span class="toggle-text">Enable real-time filesystem watcher</span>
+                        </label>
+                        <span class="field-hint">Automatically reflects newly created, edited, and deleted files in the index.</span>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="crawler-max-depth">Maximum Directory Depth</label>
+                        </div>
+                        <input type="number" id="crawler-max-depth" min="1" max="100" placeholder="Unlimited" class="pixel-input" style="max-width: 140px;">
+                        <span class="field-hint">Leave blank for unlimited directory traversal.</span>
+                    </div>
+                </div>
+            </section>
+
+            <!-- General Section (Phase 4) -->
+            <section data-page="general" class="settings-section" hidden>
+                <header class="section-header">
+                    <h2>General Launcher Settings</h2>
+                    <p class="section-desc">Manage launcher hotkeys, Windows autostart, focus blur behavior, and result counts.</p>
+                </header>
+
+                <div class="card">
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="gen-hotkey">Global Hotkey</label>
+                            <span id="hotkey-restart-badge" class="badge warning" hidden>Restart recommended</span>
+                        </div>
+                        <input type="text" id="gen-hotkey" class="pixel-input" placeholder="e.g. Alt+Space or Ctrl+Space" style="max-width: 240px;">
+                        <span class="field-hint">System-wide shortcut to summon and dismiss WayFinder.</span>
+                    </div>
+
+                    <div class="form-group toggle-group">
+                        <label class="toggle-container" for="gen-autostart">
+                            <input type="checkbox" id="gen-autostart" class="toggle-checkbox">
+                            <span class="toggle-box"></span>
+                            <span class="toggle-text">Start WayFinder on Windows boot</span>
+                        </label>
+                        <span class="field-hint">Runs WayFinder silently in the background when you log in.</span>
+                    </div>
+
+                    <div class="form-group toggle-group">
+                        <label class="toggle-container" for="gen-hide-on-blur">
+                            <input type="checkbox" id="gen-hide-on-blur" class="toggle-checkbox">
+                            <span class="toggle-box"></span>
+                            <span class="toggle-text">Hide on focus loss (blur)</span>
+                        </label>
+                        <span class="field-hint">Automatically dismisses the launcher when clicking outside or switching applications.</span>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="field-header">
+                            <label for="gen-max-results-range">Maximum Search Results</label>
+                            <div class="unit-box">
+                                <input type="number" id="gen-max-results-num" min="1" max="50">
+                                <span>items</span>
+                            </div>
+                        </div>
+                        <input type="range" id="gen-max-results-range" min="1" max="50">
+                        <span class="field-hint">Upper limit of suggestions rendered in the launcher list (1–50 items).</span>
+                    </div>
+                </div>
+            </section>
+
+            <!-- About Section -->
+            <section data-page="about" class="settings-section" hidden>
+                <header class="section-header">
+                    <h2>About &amp; Index Status</h2>
+                    <p class="section-desc">Database metrics, active configuration paths, and maintenance utilities.</p>
+                </header>
+
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <span class="stat-name">Indexed Items</span>
+                        <span class="stat-number" id="stat-entries">-</span>
+                    </div>
+                    <div class="stat-card">
+                        <span class="stat-name">Database Size</span>
+                        <span class="stat-number" id="stat-size">-</span>
+                    </div>
+                    <div class="stat-card">
+                        <span class="stat-name">Index Health</span>
+                        <span class="stat-number" id="stat-sync">-</span>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="form-group">
+                        <label for="stat-config-path">Config File Location</label>
+                        <div class="path-row">
+                            <input type="text" id="stat-config-path" class="pixel-input" readonly>
+                            <button id="btn-open-config" class="btn secondary" type="button">Open File</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card danger-card">
+                    <h3>Index Maintenance</h3>
+                    <p>Rebuild the local search database cache. Clears cached rows and rescans all configured roots.</p>
+                    <button id="btn-rebuild-index" class="btn danger" type="button">Rebuild Index</button>
+                </div>
+            </section>
+        </main>
+
+        <!-- Bottom Action Bar -->
+        <footer class="bottom-bar">
+            <div class="status-zone">
+                <span id="unsaved-badge" class="unsaved-indicator" hidden>● Unsaved changes</span>
+                <span id="feedback-msg" class="feedback-msg"></span>
+            </div>
+            <div class="action-buttons">
+                <button id="btn-reset-section" class="btn secondary" type="button">Reset section</button>
+                <button id="btn-reset-all" class="btn secondary" type="button">Reset all</button>
+                <button id="btn-save" class="btn primary" type="button">Save changes</button>
+            </div>
+        </footer>
+    </div>
+
+    <!-- Confirm Modal -->
+    <div id="confirm-modal" class="modal-backdrop" hidden>
+        <div class="modal-box">
+            <h3 id="modal-title" class="modal-title">Confirm Action</h3>
+            <p id="modal-desc" class="modal-desc">Are you sure you want to proceed?</p>
+            <div class="modal-actions">
+                <button id="modal-cancel" class="btn secondary" type="button">Cancel</button>
+                <button id="modal-confirm" class="btn danger" type="button">Confirm</button>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

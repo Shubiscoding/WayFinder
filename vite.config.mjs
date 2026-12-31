@@ -1,4 +1,9 @@
+import { fileURLToPath } from "url";
+import { dirname, resolve } from "path";
 import { defineConfig } from "vite";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 export default defineConfig({
     root: "frontend",
@@ -11,6 +16,12 @@ export default defineConfig({
 
     build: {
         outDir: "../dist",
-        emptyOutDir: true
+        emptyOutDir: true,
+        rollupOptions: {
+            input: {
+                main: resolve(__dirname, "frontend/index.html"),
+                settings: resolve(__dirname, "frontend/settings.html")
+            }
+        }
     }
 });

@@ -1,12 +1,14 @@
 {
   "identifier": "default",
-  "windows": ["main"],
+  "windows": ["main", "settings"],
   "permissions": [
     "core:default",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",
     "core:window:allow-is-visible",
+    "core:window:allow-unminimize",
+    "core:window:allow-close",
     "opener:default",
     "drag:default",
     "global-shortcut:default"
