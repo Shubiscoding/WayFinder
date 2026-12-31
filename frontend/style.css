@@ -23,6 +23,9 @@
     --text: #e4f4c8;
     --muted: #8a9c70;
     --pixel: 'Silkscreen', monospace;
+    --anim-duration: 150ms;
+    --anim-stagger: 20ms;
+    --anim-easing: ease-out;
     color-scheme: dark;
 }
 
@@ -62,7 +65,7 @@ body {
        element would clip the absolutely-positioned .menu dropdown. The open/
        close sweep is done with scaleX + opacity instead. */
     transform-origin: center top;
-    animation: sweep 360ms cubic-bezier(0.22, 1, 0.36, 1);
+    animation: sweep var(--anim-duration, 150ms) var(--anim-easing, ease-out);
 }
 
 /* ── Search bar ── */
@@ -98,7 +101,7 @@ body {
 
 .convert #input {
     flex: 0 1 auto;
-    transition: width 90ms ease-out;
+    transition: width var(--anim-duration, 90ms) var(--anim-easing, ease-out);
 }
 
 .chip::after {
@@ -112,7 +115,7 @@ body {
 }
 
 .chip.pop {
-    animation: pop 160ms steps(4);
+    animation: pop var(--anim-duration, 150ms) steps(4);
 }
 
 /* ── Mode menu (chip dropdown) ── */
@@ -127,7 +130,7 @@ body {
     background: var(--panel);
     border: 2px solid var(--lime);
     transform-origin: top;
-    animation: drop 140ms steps(4);
+    animation: drop var(--anim-duration, 140ms) steps(4);
 }
 
 .menu[hidden] {
@@ -274,7 +277,7 @@ footer b {
 
 /* ── Closing animation ── */
 .launcher.closing {
-    animation: sweep-out 300ms cubic-bezier(0.64, 0, 0.78, 0) forwards;
+    animation: sweep-out var(--anim-duration, 150ms) var(--anim-easing, ease-out) forwards;
 }
 
 /* ── Compact mode (no query typed yet) ── */
@@ -284,12 +287,12 @@ footer b {
 }
 
 .launcher:not(.compact) .results {
-    animation: reveal 140ms steps(4);
+    animation: reveal var(--anim-duration, 140ms) steps(4);
 }
 
 .results.enter li {
-    animation: row-in 160ms steps(4) backwards;
-    animation-delay: calc(var(--i) * 30ms);
+    animation: row-in var(--anim-duration, 150ms) var(--anim-easing, ease-out) backwards;
+    animation-delay: calc(var(--i) * var(--anim-stagger, 20ms));
 }
 
 /* ── Keyframes ── */
@@ -535,7 +538,7 @@ footer b {
     width: var(--progress, 0%);
     height: 100%;
     background: var(--lime);
-    transition: width 150ms linear;
+    transition: width var(--anim-duration, 150ms) linear;
 }
 
 @media (prefers-reduced-motion: reduce) {

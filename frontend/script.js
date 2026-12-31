@@ -103,7 +103,7 @@ let indexing = false;
 // Search timing. Wait a moment after typing stops before searching, and
 // ignore answers that belong to an older query.
 const DEBOUNCE_MS = 80;
-const MAX_ITEMS = 5;       // never show more than 5 suggestions
+let maxResults = 8;        // configurable via General settings
 let searchTicket = 0;      // newest search wins
 let debounceTimer;
 
@@ -297,16 +297,11 @@ loadingBox.addEventListener('keydown', (e) => {
 
 async function openSettings() {
     try {
-        const info = await invoke('get_config');
-        settingsPath.textContent = info.path;
-        settingsJson.textContent = info.raw_json;
-        if (info.error) {
-            settingsError.textContent = info.error;
-            settingsError.hidden = false;
-        } else {
-            settingsError.textContent = '';
-            settingsError.hidden = true;
-        }
+        const cfg = await invoke('get_config');
+        settingsPath.textContent = 'config.json';
+        settingsJson.textContent = JSON.stringify(cfg, null, 2);
+        settingsError.textContent = '';
+        settingsError.hidden = true;
         settingsBox.hidden = false;
         settingsBox.focus();
     } catch (err) {
@@ -694,8 +689,8 @@ function searchSys(query) {
         {
             tag: 'sys',
             title: 'Settings',
-            sub: 'View configuration (read-only)',
-            run: () => openSettings(),
+            sub: 'Open WayFinder Settings (/settings)',
+            run: () => invoke('open_settings_window'),
         },
         {
             tag: 'sys',
@@ -823,6 +818,32 @@ async function update(animate = false) {
     fitInput();
     const query = getQuery();
 
+    // Slash commands: /settings, /quit
+    if (query.startsWith('/')) {
+        const slashQuery = query.slice(1).toLowerCase().trim();
+        const slashCommands = [
+            {
+                tag: '/cmd',
+                title: '/settings',
+                sub: 'Open WayFinder Settings window',
+                run: () => invoke('open_settings_window'),
+            },
+            {
+                tag: '/cmd',
+                title: '/quit',
+                sub: 'Quit WayFinder completely',
+                run: () => invoke('quit_app'),
+            },
+        ];
+        items = slashCommands
+            .filter((c) => c.title.toLowerCase().includes(slashQuery) || c.sub.toLowerCase().includes(slashQuery))
+            .slice(0, maxResults);
+        index = 0;
+        launcher.classList.toggle('compact', false);
+        render(animate);
+        return;
+    }
+
     // Each search gets a number. If a newer search starts while this one is
     // waiting for Rust, this one is out of date and is thrown away.
     const ticket = ++searchTicket;
@@ -838,7 +859,7 @@ async function update(animate = false) {
     }
     if (ticket !== searchTicket) return;
 
-    items = result.slice(0, MAX_ITEMS);
+    items = result.slice(0, maxResults);
     index = 0;
     launcher.classList.toggle('compact', !query && items.length === 0);
     render(animate);
@@ -1022,10 +1043,25 @@ function finishClose() {
     invoke('hide_window').catch(() => {});
 }
 
+function applyAnimationConfig(anim) {
+    if (!anim) return;
+    const root = document.documentElement;
+    if (!anim.enabled || reduceMotion.matches) {
+        root.style.setProperty('--anim-duration', '0ms');
+        root.style.setProperty('--anim-stagger', '0ms');
+        root.style.setProperty('--anim-easing', 'linear');
+    } else {
+        root.style.setProperty('--anim-duration', `${anim.duration_ms}ms`);
+        root.style.setProperty('--anim-stagger', `${anim.stagger_ms}ms`);
+        root.style.setProperty('--anim-easing', anim.easing || 'ease-out');
+    }
+}
+
 /** Hide the launcher (with animation). Also hides the OS window afterward. */
 function dismissLauncher() {
     closeMenu();
-    if (reduceMotion.matches) {
+    const animDur = document.documentElement.style.getPropertyValue('--anim-duration');
+    if (reduceMotion.matches || animDur === '0ms') {
         finishClose();
     } else {
         launcher.classList.add('closing');
@@ -1208,6 +1244,25 @@ if (tauriListen) {
 // ---------------------------------------------------------------------------
 // Bootstrap
 // ---------------------------------------------------------------------------
+
+// Load initial animations and general config settings
+invoke('get_config').then((cfg) => {
+    if (cfg?.animations) applyAnimationConfig(cfg.animations);
+    if (typeof cfg?.general?.max_results === 'number') {
+        maxResults = cfg.general.max_results;
+    }
+}).catch(() => {});
+
+if (tauriListen) {
+    tauriListen('config-changed', (event) => {
+        const cfg = event.payload;
+        if (cfg?.animations) applyAnimationConfig(cfg.animations);
+        if (typeof cfg?.general?.max_results === 'number') {
+            maxResults = cfg.general.max_results;
+            update();
+        }
+    });
+}
 
 buildMenu();
 setMode('fil');

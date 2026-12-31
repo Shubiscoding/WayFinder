@@ -27,7 +27,11 @@ use std::os::windows::fs::MetadataExt;
 #[derive(Debug, Clone)]
 pub struct Filters {
     pub exclude_dirs: HashSet<String>,
+    pub include_extensions: HashSet<String>,
     pub exclude_extensions: HashSet<String>,
+    pub include_hidden: bool,
+    pub follow_symlinks: bool,
+    pub max_depth: Option<usize>,
     pub skip_dot_dirs: bool,
 }
 
@@ -35,37 +39,62 @@ impl Default for Filters {
     fn default() -> Self {
         Self {
             exclude_dirs: HashSet::new(),
+            include_extensions: HashSet::new(),
             exclude_extensions: HashSet::new(),
+            include_hidden: false,
+            follow_symlinks: false,
+            max_depth: None,
             skip_dot_dirs: true,
         }
     }
 }
 
+fn normalize_ext(ext: &str) -> String {
+    ext.trim().trim_start_matches('.').to_lowercase()
+}
+
+fn normalize_ext_set(exts: &[String]) -> HashSet<String> {
+    exts.iter()
+        .map(|s| normalize_ext(s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn normalize_dir_set(dirs: &[String]) -> HashSet<String> {
+    dirs.iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 impl Filters {
+    #[cfg(test)]
     pub fn new(
         exclude_dirs: &[String],
         exclude_extensions: &[String],
         skip_dot_dirs: bool,
     ) -> Self {
-        let dirs = exclude_dirs
-            .iter()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let exts = exclude_extensions
-            .iter()
-            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
         Self {
-            exclude_dirs: dirs,
-            exclude_extensions: exts,
+            exclude_dirs: normalize_dir_set(exclude_dirs),
+            include_extensions: HashSet::new(),
+            exclude_extensions: normalize_ext_set(exclude_extensions),
+            include_hidden: false,
+            follow_symlinks: false,
+            max_depth: None,
             skip_dot_dirs,
         }
     }
 
     pub fn from_config(cfg: &Config) -> Self {
-        Self::new(&cfg.exclude_dirs, &cfg.exclude_extensions, cfg.skip_dot_dirs)
+        Self {
+            exclude_dirs: normalize_dir_set(&cfg.crawler.exclude_dirs),
+            include_extensions: normalize_ext_set(&cfg.crawler.include_extensions),
+            exclude_extensions: normalize_ext_set(&cfg.crawler.exclude_extensions),
+            include_hidden: cfg.crawler.include_hidden,
+            follow_symlinks: cfg.crawler.follow_symlinks,
+            max_depth: cfg.crawler.max_depth,
+            skip_dot_dirs: cfg.crawler.skip_dot_dirs,
+        }
     }
 
     pub fn is_excluded_dir_name(&self, name: &str) -> bool {
@@ -78,25 +107,59 @@ impl Filters {
         self.exclude_dirs.contains(&name.to_lowercase())
     }
 
-    pub fn is_excluded_extension(&self, ext: &str) -> bool {
-        let clean = ext.trim().trim_start_matches('.');
-        !clean.is_empty() && self.exclude_extensions.contains(&clean.to_lowercase())
+    pub fn is_allowed_extension(&self, ext: &str) -> bool {
+        let clean = normalize_ext(ext);
+        if clean.is_empty() {
+            return false;
+        }
+        if self.exclude_extensions.contains(&clean) {
+            return false;
+        }
+        if self.include_extensions.is_empty() {
+            true
+        } else {
+            self.include_extensions.contains(&clean)
+        }
+    }
+
+    fn is_file_extension_skipped(&self, path: &Path) -> bool {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            !self.is_allowed_extension(ext)
+        } else {
+            !self.include_extensions.is_empty()
+        }
     }
 
     /// Walk-time filter for `WalkDir::filter_entry`.
-    /// Order: excluded dir name -> dot-dir -> extension (files only) -> hidden attribute (costliest last).
+    /// Order: depth -> excluded dir name -> dot-dir -> extension (files only) -> hidden attribute (costliest last).
     pub fn should_skip_entry(&self, entry: &walkdir::DirEntry) -> bool {
+        self.should_skip_entry_with_base_depth(entry, 0)
+    }
+
+    /// Walk-time filter applying `max_depth` relative to a configured root when starting from a nested subtree.
+    pub fn should_skip_entry_with_base_depth(
+        &self,
+        entry: &walkdir::DirEntry,
+        base_depth: usize,
+    ) -> bool {
+        if let Some(max_d) = self.max_depth
+            && base_depth.saturating_add(entry.depth()) > max_d
+        {
+            return true;
+        }
         if entry.file_type().is_dir() {
             let name = entry.file_name().to_string_lossy();
             if self.is_excluded_dir_name(&name) {
                 return true;
             }
-        } else if let Some(ext) = entry.path().extension().and_then(|e| e.to_str())
-            && self.is_excluded_extension(ext)
-        {
+        } else if self.is_file_extension_skipped(entry.path()) {
             return true;
         }
-        is_hidden(entry)
+
+        if !self.include_hidden && is_hidden(entry) {
+            return true;
+        }
+        false
     }
 
     /// Cheap in-memory check (no disk stats) for whether any strict ancestor
@@ -115,11 +178,16 @@ impl Filters {
     }
 
     /// Path-time filter for watcher `handle_path_change` and `reconcile::sync_folder`.
-    /// Order: components below root only (excluded dir names, dot-dirs) -> leaf extension (files only) -> hidden ancestors top-down.
+    /// Order: depth -> components below root only (excluded dir names, dot-dirs) -> leaf extension (files only) -> hidden ancestors top-down.
     pub fn should_skip_path(&self, path: &Path, is_dir: bool, roots: &[PathBuf]) -> bool {
         let Some((_, rel_comps)) = relative_components_ci(path, roots) else {
             return true; // outside every configured root
         };
+        if let Some(max_d) = self.max_depth
+            && rel_comps.len() > max_d
+        {
+            return true;
+        }
         let count = rel_comps.len();
         for (i, comp) in rel_comps.iter().enumerate() {
             if i + 1 == count && !is_dir {
@@ -129,13 +197,13 @@ impl Filters {
                 return true;
             }
         }
-        if !is_dir
-            && let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && self.is_excluded_extension(ext)
-        {
+        if !is_dir && self.is_file_extension_skipped(path) {
             return true;
         }
-        is_hidden_in_roots(path, roots)
+        if !self.include_hidden && is_hidden_in_roots(path, roots) {
+            return true;
+        }
+        false
     }
 }
 
@@ -225,12 +293,27 @@ pub fn is_hidden_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
     false
 }
 
-/// Index `start` and everything under it. Never follows links, so it cannot
-/// loop on symlink/junction cycles. Returns the number of rows written.
-pub fn index_tree(tx: &mut BatchTx, start: &Path, filters: &Filters) -> u64 {
+fn depth_in_roots(path: &Path, roots: &[PathBuf]) -> usize {
+    relative_components_ci(path, roots)
+        .map(|(_, comps)| comps.len())
+        .unwrap_or(0)
+}
+
+/// Index `start` and everything under it, respecting `filters.max_depth` relative to `roots`.
+/// Returns the number of rows written.
+pub fn index_tree(tx: &mut BatchTx, start: &Path, roots: &[PathBuf], filters: &Filters) -> u64 {
+    let base_depth = depth_in_roots(start, roots);
+    if let Some(max_d) = filters.max_depth
+        && base_depth > max_d
+    {
+        return 0;
+    }
+
     let mut n = 0;
-    let walker = WalkDir::new(start).follow_links(false).into_iter();
-    for result in walker.filter_entry(|e| e.depth() == 0 || !filters.should_skip_entry(e)) {
+    let walker = WalkDir::new(start).follow_links(filters.follow_symlinks).into_iter();
+    for result in walker.filter_entry(|e| {
+        e.depth() == 0 || !filters.should_skip_entry_with_base_depth(e, base_depth)
+    }) {
         let entry = match result {
             Ok(e) => e,
             Err(_) => continue,
@@ -292,14 +375,21 @@ where
         log::info!("[crawler] Indexing {:?} …", root);
 
         let walker = WalkDir::new(root)
-            .follow_links(false) // never follow symlinks / junctions
+            .follow_links(filters.follow_symlinks)
             .into_iter();
 
         for result in walker.filter_entry(|e| e.depth() == 0 || !filters.should_skip_entry(e)) {
             let entry = match result {
                 Ok(e) => e,
                 Err(e) => {
-                    // Permission denied and similar — log and continue.
+                    if e.depth() == 0 {
+                        tx.finish();
+                        return Err(format!(
+                            "Could not scan configured root \"{}\": {e}",
+                            root.display()
+                        ));
+                    }
+                    // Nested permission denied and similar — log and continue.
                     log::debug!("[crawler] Skipping: {e}");
                     continue;
                 }
@@ -536,6 +626,40 @@ mod tests {
         assert_eq!(count, 3, "expected normal.txt + my_junction + cycle_to_root only");
         drop(conn);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_index_tree_respects_max_depth_from_configured_root() {
+        let base = std::env::temp_dir().join(format!("wf_test_depth_inc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let sub = root.join("sub");
+        let nested = sub.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(sub.join("depth2.txt"), "too deep").unwrap();
+        fs::write(nested.join("depth3.txt"), "way too deep").unwrap();
+
+        let db_path = base.join("depth.db");
+        let conn = database::open(&db_path).unwrap();
+        database::create_table(&conn).unwrap();
+
+        let filters = Filters {
+            max_depth: Some(1),
+            ..Filters::default()
+        };
+
+        let mut tx = BatchTx::new(&conn);
+        let written = index_tree(&mut tx, &sub, std::slice::from_ref(&root), &filters);
+        tx.finish();
+
+        // root/sub is at depth 1 (<= 1), while root/sub/depth2.txt is at depth 2 (> 1).
+        assert_eq!(written, 1);
+        assert!(database::is_indexed(&conn, &sub.to_string_lossy()));
+        assert!(!database::is_indexed(&conn, &sub.join("depth2.txt").to_string_lossy()));
+        assert!(!database::is_indexed(&conn, &nested.to_string_lossy()));
+
+        drop(conn);
         let _ = fs::remove_dir_all(&base);
     }
 }

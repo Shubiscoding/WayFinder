@@ -70,7 +70,7 @@ where
     F: FnMut(u64, u64),
 {
     run_reconcile_with(db_path, roots, on_progress, |root, emit| {
-        let walker = WalkDir::new(root).follow_links(false).into_iter();
+        let walker = WalkDir::new(root).follow_links(filters.follow_symlinks).into_iter();
         for result in walker.filter_entry(|e| e.depth() == 0 || !filters.should_skip_entry(e)) {
             match result {
                 Ok(entry) => {
@@ -328,17 +328,69 @@ pub fn run_fallback_check(db_path: &Path, roots: &[PathBuf], filters: &Filters) 
 // Configurable fallback loop (default 15 minutes)
 // ---------------------------------------------------------------------------
 
+pub struct FallbackHandle {
+    state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FallbackHandle {
+    pub fn stop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub fn start_fallback_loop(
     db_path: PathBuf,
     roots: Vec<PathBuf>,
     filters: Filters,
     interval_secs: u64,
-) {
+    reindexing_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> FallbackHandle {
     let sleep_secs = interval_secs.max(10);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(sleep_secs));
-        run_cheap_fallback(&db_path, &roots, &filters);
+    let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let state_bg = std::sync::Arc::clone(&state);
+
+    let thread = std::thread::spawn(move || {
+        let (lock, cvar) = &*state_bg;
+        loop {
+            let mut stopped = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            while !*stopped {
+                let (guard, timeout) = match cvar.wait_timeout(stopped, Duration::from_secs(sleep_secs)) {
+                    Ok(res) => res,
+                    Err(_) => return,
+                };
+                stopped = guard;
+                if *stopped || timeout.timed_out() {
+                    break;
+                }
+            }
+            if *stopped {
+                break;
+            }
+            drop(stopped);
+
+            if reindexing_guard.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            run_cheap_fallback(&db_path, &roots, &filters);
+        }
+        log::info!("[reconcile] Fallback loop stopped cleanly.");
     });
+
+    FallbackHandle {
+        state,
+        thread: Some(thread),
+    }
 }
 
 fn run_cheap_fallback(db_path: &Path, roots: &[PathBuf], filters: &Filters) {
@@ -465,7 +517,7 @@ fn sync_folder(
         if is_dir && !db_children.contains(&ps_key) {
             // New folder: index its whole subtree now. Otherwise its contents
             // would never be scanned (its mtime would already match next cycle).
-            crawler::index_tree(tx, &p, filters);
+            crawler::index_tree(tx, &p, roots, filters);
         } else {
             let fe = FileEntry::new(
                 child.file_name().to_string_lossy().to_string(),

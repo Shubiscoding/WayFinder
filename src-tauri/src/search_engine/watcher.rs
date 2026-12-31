@@ -104,15 +104,40 @@ fn process_event_paths(
     outcome
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub struct WatcherHandle {
+    stop_signal: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WatcherHandle {
+    pub fn stop(&mut self) {
+        self.stop_signal.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub fn start_watcher(
     db_path: PathBuf,
     roots: Vec<PathBuf>,
     ignore_dirs: Vec<PathBuf>,
     filters: Filters,
-) {
-    std::thread::spawn(move || {
-        run_watcher(&db_path, &roots, &ignore_dirs, &filters);
+) -> WatcherHandle {
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_signal);
+
+    let thread = std::thread::spawn(move || {
+        run_watcher(&db_path, &roots, &ignore_dirs, &filters, stop_bg);
     });
+
+    WatcherHandle {
+        stop_signal,
+        thread: Some(thread),
+    }
 }
 
 fn run_watcher(
@@ -120,6 +145,7 @@ fn run_watcher(
     roots: &[PathBuf],
     ignore_dirs: &[PathBuf],
     filters: &Filters,
+    stop_signal: Arc<AtomicBool>,
 ) {
     let app_dirs = apps::start_menu_dirs();
     if roots.is_empty() && app_dirs.is_empty() {
@@ -165,9 +191,9 @@ fn run_watcher(
 
     let mut err_log = RateLimitedLog::new(Duration::from_secs(5));
 
-    while let Ok(event_result) = rx.recv() {
-        match event_result {
-            Ok(events) => {
+    while !stop_signal.load(Ordering::SeqCst) {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(events)) => {
                 let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
                 let outcome = process_event_paths(
                     &conn,
@@ -185,9 +211,12 @@ fn run_watcher(
                     log::error!("[watcher] Error syncing apps after Start Menu change: {e}");
                 }
             }
-            Err(e) => log::error!("[watcher] Watch error: {e:?}"),
+            Ok(Err(e)) => log::error!("[watcher] Watch error: {e:?}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    log::info!("[watcher] Watcher stopped cleanly.");
 }
 
 fn remove_subtree(
@@ -243,7 +272,7 @@ fn handle_path_change(
     // is indexed with one safe walk. Known directories only get a row update,
     // so every mtime change does not re-walk the whole subtree.
     if is_dir && !database::is_indexed(tx.conn(), &path_str) {
-        crawler::index_tree(tx, path, filters);
+        crawler::index_tree(tx, path, roots, filters);
         return;
     }
 
