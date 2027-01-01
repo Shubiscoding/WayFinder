@@ -1,33 +1,4 @@
-/* ── Locally bundled pixel fonts (Phase 3 — no Google Fonts network call) ── */
-@font-face {
-    font-family: 'Silkscreen';
-    font-style: normal;
-    font-weight: 400;
-    font-display: swap;
-    src: url('fonts/Silkscreen.ttf') format('truetype');
-}
-
-@font-face {
-    font-family: 'VT323';
-    font-style: normal;
-    font-weight: 400;
-    font-display: swap;
-    src: url('fonts/VT323.ttf') format('truetype');
-}
-
-:root {
-    --bg: #0d1108;
-    --panel: #141b0d;
-    --line: #2a3a17;
-    --lime: #b8ff2c;
-    --text: #e4f4c8;
-    --muted: #8a9c70;
-    --pixel: 'Silkscreen', monospace;
-    --anim-duration: 150ms;
-    --anim-stagger: 20ms;
-    --anim-easing: ease-out;
-    color-scheme: dark;
-}
+/* style.css — Styles for the WayFinder main launcher window (imports tokens.css). */
 
 * {
     box-sizing: border-box;
@@ -41,7 +12,7 @@ html, body { overflow: hidden; width: 100%; height: 100%; }
 /* A near-invisible background on html so fully-transparent pixels are not
    click-through on Windows. The wallpaper is still visible (0.01 opacity).
    body stays transparent; colour comes from .launcher. */
-html { background: rgba(0, 0, 0, 0.01); }
+html { background: var(--hit-shield); }
 
 /* Transparent body — the Tauri window is set to transparent:true so the
    desktop shows through wherever the panel is not drawn. */
@@ -171,9 +142,11 @@ input::placeholder {
 /* ── Results list ── */
 .results {
     list-style: none;
+    max-height: 318px; /* 5 visible rows; rows 6–10 scroll cleanly without scrollbar */
     overflow-y: auto;
     border-top: 2px solid var(--line);
     scrollbar-width: none;
+    -ms-overflow-style: none;
 }
 
 .results::-webkit-scrollbar,
@@ -318,7 +291,7 @@ footer b {
     align-items: center;
     justify-content: center;
     gap: 16px;
-    background: rgba(13, 17, 8, 0.90);
+    background: var(--overlay-bg);
     z-index: 100;
     padding: 32px;
 }
@@ -348,128 +321,8 @@ footer b {
     cursor: pointer;
 }
 
-/* ── Settings modal (Phase 5.5.5) ── */
-.settings-box {
-    position: fixed;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    background: rgba(13, 17, 8, 0.94);
-    z-index: 100;
-    padding: 24px;
-}
-
-.settings-box[hidden] {
-    display: none;
-}
-
-.settings-content {
-    width: 620px;
-    max-height: 500px;
-    background: var(--bg);
-    border: 2px solid var(--lime);
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.8);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 20px;
-    box-sizing: border-box;
-}
-
-.settings-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    border-bottom: 1px solid var(--line);
-    padding-bottom: 8px;
-}
-
-.settings-heading {
-    font: 18px var(--pixel);
-    color: var(--lime);
-    letter-spacing: 0.5px;
-}
-
-.settings-sub {
-    font-size: 14px;
-    color: var(--muted);
-    font-family: var(--pixel);
-}
-
-.settings-path {
-    font-size: 13px;
-    font-family: var(--pixel);
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    margin: 0;
-}
-
-.settings-error {
-    font-size: 14px;
-    color: #ff6b6b;
-    background: rgba(255, 107, 107, 0.1);
-    border: 1px solid #ff6b6b;
-    padding: 6px 10px;
-    margin: 0;
-}
-
-.settings-error[hidden] {
-    display: none;
-}
-
-.settings-json {
-    margin: 0;
-    padding: 12px;
-    font-size: 14px;
-    line-height: 1.4;
-    color: var(--text);
-    background: rgba(0, 0, 0, 0.4);
-    border: 1px solid var(--line);
-    max-height: 240px;
-    overflow-y: auto;
-    scrollbar-width: none;
-    -ms-overflow-style: none;
-    font-family: Consolas, monospace;
-    white-space: pre-wrap;
-    word-break: break-all;
-}
-
-.settings-json::-webkit-scrollbar {
-    display: none;
-}
-
-.settings-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 12px;
-    padding-top: 4px;
-}
-
-.settings-btn {
-    padding: 6px 20px;
-    font: 14px var(--pixel);
-    color: var(--bg);
-    background: var(--lime);
-    border: 0;
-    cursor: pointer;
-}
-
-.settings-btn.secondary {
-    background: transparent;
-    color: var(--lime);
-    border: 1px solid var(--lime);
-}
-
-.settings-btn:hover {
-    filter: brightness(1.15);
-}
-
 /* ── Loading screen (reusable — driven by showLoading() in script.js) ──
-   Sits below the error box and settings modal (z-index 100) so errors raised
+   Sits below the error box (z-index 100) so errors raised
    while loading are still visible. */
 .loading-box {
     position: fixed;
@@ -477,7 +330,7 @@ footer b {
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(13, 17, 8, 0.94);
+    background: var(--overlay-bg-strong);
     z-index: 90;
     padding: 24px;
     outline: 0;

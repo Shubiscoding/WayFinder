@@ -22,6 +22,7 @@ const PRESETS = {
 let savedConfig = null;
 let draftConfig = null;
 let appliedCrawlerConfig = null;
+let pendingCrawlerConfig = null;
 let activePage = 'animations';
 let isDirty = false;
 let isSaving = false;
@@ -146,11 +147,21 @@ window.addEventListener('hashchange', () => {
 function setFeedback(msg, isError = false) {
     if (!feedbackMsg) return;
     feedbackMsg.textContent = msg;
-    feedbackMsg.style.color = isError ? 'var(--danger)' : 'var(--lime)';
+    feedbackMsg.classList.toggle('error', isError);
     clearTimeout(feedbackTimer);
-    feedbackTimer = setTimeout(() => {
-        feedbackMsg.textContent = '';
-    }, 4000);
+    // Errors stay visible until the next user action (conventions.md Settings exception).
+    if (!isError) {
+        feedbackTimer = setTimeout(() => {
+            feedbackMsg.textContent = '';
+        }, 4000);
+    }
+}
+
+function syncAllControls() {
+    syncAnimationControls();
+    syncCrawlerControls();
+    syncGeneralControls();
+    checkDirty();
 }
 
 function checkDirty() {
@@ -198,7 +209,7 @@ function reconcileDraftAfterSave(submitted, returned) {
 function updatePreviewStyles() {
     if (!previewStage || !draftConfig?.animations) return;
     const anim = draftConfig.animations;
-    if (!anim.enabled) {
+    if (!anim.enabled || reduceMotionQuery.matches) {
         previewStage.style.setProperty('--preview-duration', '0ms');
         previewStage.style.setProperty('--preview-stagger', '0ms');
         previewStage.style.setProperty('--preview-easing', 'linear');
@@ -236,18 +247,34 @@ function syncAnimationControls() {
 }
 
 function bindPair(numInput, rangeInput, onValueChange) {
+    const min = numInput.min !== '' ? parseInt(numInput.min, 10) : -Infinity;
+    const max = numInput.max !== '' ? parseInt(numInput.max, 10) : Infinity;
+
+    const clamp = (val) => Math.max(min, Math.min(max, val));
+
     numInput.addEventListener('input', () => {
         const val = parseInt(numInput.value, 10);
         if (!isNaN(val)) {
-            rangeInput.value = val;
-            onValueChange(val);
+            const clamped = clamp(val);
+            numInput.value = clamped;
+            rangeInput.value = clamped;
+            onValueChange(clamped);
         }
     });
 
+    numInput.addEventListener('blur', () => {
+        const val = parseInt(numInput.value, 10);
+        const clamped = isNaN(val) ? clamp(parseInt(rangeInput.value, 10) || 0) : clamp(val);
+        numInput.value = clamped;
+        rangeInput.value = clamped;
+        onValueChange(clamped);
+    });
+
     rangeInput.addEventListener('input', () => {
-        const val = parseInt(rangeInput.value, 10);
-        numInput.value = val;
-        onValueChange(val);
+        const clamped = clamp(parseInt(rangeInput.value, 10));
+        numInput.value = clamped;
+        rangeInput.value = clamped;
+        onValueChange(clamped);
     });
 }
 
@@ -292,7 +319,10 @@ function renderRoots() {
     if (roots.length === 0) {
         const emptyDiv = document.createElement('div');
         emptyDiv.className = 'root-row';
-        emptyDiv.innerHTML = '<span class="root-path" style="color:var(--muted)">Default: User Home Folder (%USERPROFILE%)</span>';
+        const emptySpan = document.createElement('span');
+        emptySpan.className = 'root-path root-path-muted';
+        emptySpan.textContent = 'Default: User Home Folder (%USERPROFILE%)';
+        emptyDiv.append(emptySpan);
         rootsList.append(emptyDiv);
         return;
     }
@@ -332,7 +362,7 @@ function renderChips(container, items, onRemove) {
         const btnDel = document.createElement('button');
         btnDel.type = 'button';
         btnDel.className = 'chip-remove';
-        btnDel.innerHTML = '&times;';
+        btnDel.textContent = '×';
         btnDel.addEventListener('click', () => onRemove(i));
 
         chip.append(btnDel);
@@ -456,17 +486,16 @@ btnApplyReindex?.addEventListener('click', () =>
             savedConfig = JSON.parse(JSON.stringify(updated));
             const hadConcurrentEdits = reconcileDraftAfterSave(submitted, updated);
             if (!hadConcurrentEdits) {
-                syncCrawlerControls();
-                syncAnimationControls();
-                syncGeneralControls();
+                syncAllControls();
+            } else {
+                checkDirty();
             }
-            checkDirty();
 
+            pendingCrawlerConfig = JSON.parse(JSON.stringify(updated.crawler));
             await invoke('reindex_crawler');
-            appliedCrawlerConfig = JSON.parse(JSON.stringify(updated.crawler));
-            checkDirty();
             setFeedback('Crawler settings applied. Reindexing started in background.');
         } catch (err) {
+            pendingCrawlerConfig = null;
             checkDirty();
             setFeedback(`Reindex error: ${err}`, true);
         }
@@ -508,7 +537,7 @@ genHideOnBlur?.addEventListener('change', () => {
 });
 
 bindPair(genMaxResultsNum, genMaxResultsRange, (val) => {
-    draftConfig.general.max_results = Math.max(1, Math.min(50, val));
+    draftConfig.general.max_results = Math.max(1, Math.min(10, val));
     checkDirty();
 });
 
@@ -552,14 +581,14 @@ btnRebuildIndex?.addEventListener('click', () => {
         'Are you sure you want to rebuild the entire search index? All cached records will be cleared and your configured roots rescanned.',
         async () => {
             try {
+                pendingCrawlerConfig = savedConfig?.crawler
+                    ? JSON.parse(JSON.stringify(savedConfig.crawler))
+                    : null;
                 await invoke('rebuild_index');
-                if (savedConfig?.crawler) {
-                    appliedCrawlerConfig = JSON.parse(JSON.stringify(savedConfig.crawler));
-                    checkDirty();
-                }
                 setFeedback('Index rebuild started in background.');
                 await loadAboutStats();
             } catch (err) {
+                pendingCrawlerConfig = null;
                 setFeedback(`Rebuild error: ${err}`, true);
             }
         }
@@ -616,10 +645,11 @@ async function runReset(section, successMessage) {
             const updated = await invoke('reset_config', { section });
             savedConfig = JSON.parse(JSON.stringify(updated));
             draftConfig = JSON.parse(JSON.stringify(updated));
-            syncAnimationControls();
-            syncCrawlerControls();
-            syncGeneralControls();
-            checkDirty();
+            if (section === 'crawler' || section === null) {
+                pendingCrawlerConfig = null;
+                appliedCrawlerConfig = JSON.parse(JSON.stringify(updated.crawler));
+            }
+            syncAllControls();
             setFeedback(successMessage);
         } catch (err) {
             setFeedback(`Reset error: ${err}`, true);
@@ -635,11 +665,10 @@ btnSave.addEventListener('click', () =>
             savedConfig = JSON.parse(JSON.stringify(updated));
             const hadConcurrentEdits = reconcileDraftAfterSave(submitted, updated);
             if (!hadConcurrentEdits) {
-                syncAnimationControls();
-                syncCrawlerControls();
-                syncGeneralControls();
+                syncAllControls();
+            } else {
+                checkDirty();
             }
-            checkDirty();
             setFeedback('Settings saved successfully.');
         } catch (err) {
             setFeedback(`Save error: ${err}`, true);
@@ -679,15 +708,7 @@ async function initSettings() {
             savedConfig = JSON.parse(JSON.stringify(cfg));
             draftConfig = JSON.parse(JSON.stringify(cfg));
             appliedCrawlerConfig = JSON.parse(JSON.stringify(cfg.crawler));
-
-            if (reduceMotionQuery.matches && draftConfig.animations.enabled) {
-                draftConfig.animations.enabled = false;
-            }
-
-            syncAnimationControls();
-            syncCrawlerControls();
-            syncGeneralControls();
-            checkDirty();
+            syncAllControls();
         } catch (err) {
             setFeedback(`Could not load configuration: ${err}`, true);
         }
@@ -701,10 +722,27 @@ async function initSettings() {
             if (!isDirty && !isSaving) {
                 savedConfig = JSON.parse(JSON.stringify(updated));
                 draftConfig = JSON.parse(JSON.stringify(updated));
-                syncAnimationControls();
-                syncCrawlerControls();
-                syncGeneralControls();
+                syncAllControls();
+            }
+        });
+
+        tauriListen('config-warning', (event) => {
+            if (event.payload) {
+                setFeedback(String(event.payload), true);
+            }
+        });
+
+        tauriListen('sync-complete', (event) => {
+            const payload = event.payload;
+            if (!payload?.error && pendingCrawlerConfig) {
+                appliedCrawlerConfig = pendingCrawlerConfig;
+                pendingCrawlerConfig = null;
                 checkDirty();
+                setFeedback('Index sync complete.');
+            } else if (payload?.error) {
+                pendingCrawlerConfig = null;
+                checkDirty();
+                setFeedback(`Index sync failed: ${payload.error}`, true);
             }
         });
     }

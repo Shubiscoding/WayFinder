@@ -75,14 +75,6 @@ const loadingBar     = document.getElementById('loading-bar');
 const loadingDetail  = document.getElementById('loading-detail');
 const loadingHint    = document.getElementById('loading-hint');
 
-// Settings modal DOM references (Phase 5.5.5)
-const settingsBox   = document.getElementById('settings-box');
-const settingsPath  = document.getElementById('settings-path');
-const settingsError = document.getElementById('settings-error');
-const settingsJson  = document.getElementById('settings-json');
-const settingsOpen  = document.getElementById('settings-open');
-const settingsClose = document.getElementById('settings-close');
-
 let mode        = 'fil';
 let menuIndex   = 0;
 let items       = [];
@@ -135,14 +127,11 @@ errorBox.addEventListener('keydown', (e) => {
 //
 // Nothing here runs on its own — the screen only appears when you call it:
 //
-//   const stop = showLoading('watcher');   // show the "watcher" preset
+//   const stop = showLoading('sync');      // show the "sync" preset
 //   ...do work...
 //   stop();                                // hide it again
 //
-//   await withLoading(() => invoke('some_command'), 'watcher');
-//       // shows the screen, awaits the task, always hides it afterwards
-//
-//   showLoading('watcher', { detail: 'Almost there', dismissible: true });
+//   showLoading('sync', { detail: 'Almost there', dismissible: true });
 //   showLoading('Any custom text…');       // unknown names are used as the message
 //   showLoading({ message: 'One-off', timeoutMs: 5000 });
 //   hideLoading();                         // force-hide every loading screen
@@ -162,9 +151,6 @@ errorBox.addEventListener('keydown', (e) => {
  *   onCancel     function called when the user cancels with Esc
  */
 const LOADING_PRESETS = {
-    watcher: {
-        message: 'Watcher is loading data…',
-    },
     sync: {
         message: 'Watcher is loading data…',
         detail: 'Preparing index…',
@@ -266,16 +252,6 @@ function hideLoading() {
     renderLoading();
 }
 
-/** Run a task (promise or function) behind a loading screen. */
-async function withLoading(task, spec = 'watcher', overrides = {}) {
-    const stop = showLoading(spec, overrides);
-    try {
-        return await (typeof task === 'function' ? task() : task);
-    } finally {
-        stop();
-    }
-}
-
 /** Esc on a dismissible loading screen: hide it and run its onCancel. */
 function cancelLoading() {
     const top = loadingStack.at(-1);
@@ -292,41 +268,6 @@ loadingBox.addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------------------
-// Settings modal (Phase 5.5.5)
-// ---------------------------------------------------------------------------
-
-async function openSettings() {
-    try {
-        const cfg = await invoke('get_config');
-        settingsPath.textContent = 'config.json';
-        settingsJson.textContent = JSON.stringify(cfg, null, 2);
-        settingsError.textContent = '';
-        settingsError.hidden = true;
-        settingsBox.hidden = false;
-        settingsBox.focus();
-    } catch (err) {
-        showError(`Could not load settings: ${err}`);
-    }
-}
-
-function closeSettings() {
-    settingsBox.hidden = true;
-    input.focus();
-}
-
-settingsOpen?.addEventListener('click', () => {
-    invoke('open_config').catch((err) => showError(String(err)));
-});
-
-settingsClose?.addEventListener('click', closeSettings);
-
-settingsBox?.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-        closeSettings();
-    }
-});
-
-// ---------------------------------------------------------------------------
 // Status line (small transient messages)
 // ---------------------------------------------------------------------------
 
@@ -339,9 +280,6 @@ function say(message) {
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------
-
-const includes = (text, query) =>
-    text.toLowerCase().includes(query.toLowerCase());
 
 /** Create a DOM element with optional class and text. */
 function el(tag, className, text) {
@@ -437,54 +375,43 @@ async function beginDragOut(item) {
 // Search functions
 // ---------------------------------------------------------------------------
 
-/** Search files via the Rust backend. Returns a Promise<item[]>. */
-async function searchFiles(query) {
+async function searchIndex(command, label, query, formatTag) {
     if (indexing) {
         return [{
             tag: '…',
-            title: 'Indexing your files',
+            title: `Indexing your ${label.toLowerCase()}s`,
             sub: 'Results will appear when done',
             run: () => {},
         }];
     }
     try {
-        const hits = await invoke('search_files', { query });
+        const hits = await invoke(command, { query });
         return hits.map((h) => ({
-            tag: h.extension ? `.${h.extension}` : (h.is_dir ? 'dir' : 'file'),
+            tag: formatTag(h),
             title: h.name,
             sub: h.path,
             dragPath: h.path,
             run: () => openPath(h.path),
         }));
     } catch (err) {
-        showError(`File search failed: ${err}`);
+        showError(`${label} search failed: ${err}`);
         return [];
     }
 }
 
+/** Search files via the Rust backend. Returns a Promise<item[]>. */
+function searchFiles(query) {
+    return searchIndex(
+        'search_files',
+        'File',
+        query,
+        (h) => (h.extension ? `.${h.extension}` : (h.is_dir ? 'dir' : 'file')),
+    );
+}
+
 /** Search folders via the Rust backend. Returns a Promise<item[]>. */
-async function searchFolders(query) {
-    if (indexing) {
-        return [{
-            tag: '…',
-            title: 'Indexing your folders',
-            sub: 'Results will appear when done',
-            run: () => {},
-        }];
-    }
-    try {
-        const hits = await invoke('search_folders', { query });
-        return hits.map((h) => ({
-            tag: 'dir',
-            title: h.name,
-            sub: h.path,
-            dragPath: h.path,
-            run: () => openPath(h.path),
-        }));
-    } catch (err) {
-        showError(`Folder search failed: ${err}`);
-        return [];
-    }
+function searchFolders(query) {
+    return searchIndex('search_folders', 'Folder', query, () => 'dir');
 }
 
 /** Search installed applications via the Rust backend. Returns a Promise<item[]>. */
@@ -682,26 +609,28 @@ function searchWeb(query) {
     }];
 }
 
-/** System commands: Settings, Quit WayFinder (Phase 5.5.2 & 5.5.5). */
+const SYS_ACTIONS = [
+    {
+        tag: 'sys',
+        slash: '/settings',
+        title: 'Settings',
+        sub: 'Open WayFinder Settings (/settings)',
+        run: () => invoke('open_settings_window'),
+    },
+    {
+        tag: 'sys',
+        slash: '/quit',
+        title: 'Quit WayFinder',
+        sub: 'Exit the application completely',
+        run: () => invoke('quit_app'),
+    },
+];
+
+/** System commands: Settings, Quit WayFinder. */
 function searchSys(query) {
     const q = (query || '').trim().toLowerCase();
-    const actions = [
-        {
-            tag: 'sys',
-            title: 'Settings',
-            sub: 'Open WayFinder Settings (/settings)',
-            run: () => invoke('open_settings_window'),
-        },
-        {
-            tag: 'sys',
-            title: 'Quit WayFinder',
-            sub: 'Exit the application completely',
-            run: () => invoke('quit_app'),
-        },
-    ];
-
-    if (!q) return actions;
-    return actions.filter(
+    if (!q) return SYS_ACTIONS;
+    return SYS_ACTIONS.filter(
         (a) => a.title.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q)
     );
 }
@@ -821,21 +750,13 @@ async function update(animate = false) {
     // Slash commands: /settings, /quit
     if (query.startsWith('/')) {
         const slashQuery = query.slice(1).toLowerCase().trim();
-        const slashCommands = [
-            {
+        items = SYS_ACTIONS
+            .map((a) => ({
                 tag: '/cmd',
-                title: '/settings',
-                sub: 'Open WayFinder Settings window',
-                run: () => invoke('open_settings_window'),
-            },
-            {
-                tag: '/cmd',
-                title: '/quit',
-                sub: 'Quit WayFinder completely',
-                run: () => invoke('quit_app'),
-            },
-        ];
-        items = slashCommands
+                title: a.slash,
+                sub: a.sub,
+                run: a.run,
+            }))
             .filter((c) => c.title.toLowerCase().includes(slashQuery) || c.sub.toLowerCase().includes(slashQuery))
             .slice(0, maxResults);
         index = 0;
@@ -911,13 +832,6 @@ function onKeydown(e) {
         e.preventDefault();
         return;
     }
-    if (settingsBox && !settingsBox.hidden) {
-        if (e.key === 'Escape') {
-            closeSettings();
-            e.preventDefault();
-            return;
-        }
-    }
     const menuOpen = !menu.hidden;
     const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
 
@@ -957,7 +871,7 @@ function onKeydown(e) {
         );
         closeMenu();
     } else if (e.key === 'Escape') {
-        // Esc hides the launcher (global Ctrl+Space brings it back).
+        // Esc hides the launcher (global Alt+Space brings it back).
         if (menuOpen) {
             closeMenu();
         } else if (input.value || input2.value) {
@@ -1022,10 +936,10 @@ document.addEventListener('mousedown', (e) => {
 // Show / hide the launcher window (Phase 2: global hotkey integration)
 //
 // State machine:
-//   OS window hidden  ──[Ctrl+Space]──►  OS window shown → launcher resets
+//   OS window hidden  ──[Alt+Space]──►  OS window shown → launcher resets
 //   Launcher visible  ──[Esc / outside]──►  animate out → OS window hidden
 //
-// The global Ctrl+Space shortcut is registered in Rust (main.rs). It calls
+// The global Alt+Space shortcut is registered in Rust (main.rs). It calls
 // window.show() / window.hide(). We mirror that on the JS side:
 //   • When the OS window gets focus (shown by the shortcut) we reset the
 //     launcher so it's always clean on open.
@@ -1208,7 +1122,6 @@ async function initSync() {
 const tauriListen = window.__TAURI__?.event?.listen;
 if (tauriListen) {
     tauriListen('launcher-shown', resetLauncher);
-    tauriListen('open-settings', openSettings);
 
     tauriListen('sync-progress', (event) => {
         const data = event.payload;
@@ -1230,14 +1143,14 @@ if (tauriListen) {
             syncStopFn = null;
         }
         hideLoading();
-        say('Index complete');
-        input.focus();
-        update();
-
         const payload = event.payload;
         if (payload?.error) {
-            showError(`Startup sync failed while indexing files:\n\n${payload.error}\n\nWayFinder will continue running, but recent file changes might not appear in search results. Check your folders in Settings (Ctrl+,) or restart the app to try again.`);
+            showError(`Startup sync failed while indexing files:\n\n${payload.error}\n\nWayFinder will continue running, but recent file changes might not appear in search results. Check your folders in Settings (/settings, sys:settings, or the tray menu) or restart the app to try again.`);
+        } else {
+            say('Index complete');
         }
+        input.focus();
+        update();
     });
 }
 

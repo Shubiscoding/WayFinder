@@ -1,33 +1,4 @@
-@font-face {
-    font-family: 'Silkscreen';
-    font-style: normal;
-    font-weight: 400;
-    font-display: swap;
-    src: url('fonts/Silkscreen.ttf') format('truetype');
-}
-
-@font-face {
-    font-family: 'VT323';
-    font-style: normal;
-    font-weight: 400;
-    font-display: swap;
-    src: url('fonts/VT323.ttf') format('truetype');
-}
-
-:root {
-    --bg: #0d1108;
-    --panel: #141b0d;
-    --card: #182210;
-    --line: #2a3a17;
-    --lime: #b8ff2c;
-    --text: #e4f4c8;
-    --muted: #8a9c70;
-    --danger: #ff5555;
-    --warning: #ffb86c;
-    --pixel: 'Silkscreen', monospace;
-    --body-font: 'VT323', monospace;
-    color-scheme: dark;
-}
+/* settings.css — Styles for the WayFinder Settings window (imports tokens.css). */
 
 * {
     box-sizing: border-box;
@@ -107,7 +78,7 @@ body {
 }
 
 .nav-item:hover {
-    background: rgba(184, 255, 44, 0.08);
+    background: var(--lime-hover);
     border-color: var(--line);
 }
 
@@ -178,7 +149,7 @@ body {
 
 /* Notice Bar (e.g. Reindex Required) */
 .notice-bar {
-    background: rgba(184, 255, 44, 0.12);
+    background: var(--lime-notice);
     border: 1px solid var(--lime);
     padding: 12px 18px;
     display: flex;
@@ -447,6 +418,10 @@ input[type="range"]::-moz-range-thumb {
     white-space: nowrap;
 }
 
+.root-path-muted {
+    color: var(--muted);
+}
+
 /* ── Live Motion Preview ── */
 .preview-box {
     background: var(--card);
@@ -484,7 +459,7 @@ input[type="range"]::-moz-range-thumb {
     max-width: 480px;
     background: var(--panel);
     border: 2px solid var(--lime);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 4px 16px var(--shadow-soft);
 }
 
 .preview-search-bar {
@@ -522,7 +497,7 @@ input[type="range"]::-moz-range-thumb {
     align-items: center;
     gap: 12px;
     padding: 8px 14px;
-    border-bottom: 1px solid rgba(42, 58, 23, 0.4);
+    border-bottom: 1px solid var(--line-soft);
     opacity: 1;
     transform: none;
 }
@@ -612,8 +587,8 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .danger-card {
-    border-color: rgba(255, 85, 85, 0.5);
-    background: rgba(255, 85, 85, 0.05);
+    border-color: var(--danger-border);
+    background: var(--danger-bg);
 }
 
 .danger-card h3 {
@@ -660,6 +635,10 @@ input[type="range"]::-moz-range-thumb {
 .feedback-msg {
     font: 13px var(--pixel);
     color: var(--lime);
+}
+
+.feedback-msg.error {
+    color: var(--danger);
 }
 
 @keyframes pulse {
@@ -723,7 +702,7 @@ input[type="range"]::-moz-range-thumb {
 .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(13, 17, 8, 0.88);
+    background: var(--overlay-bg-modal);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -742,7 +721,7 @@ input[type="range"]::-moz-range-thumb {
     display: flex;
     flex-direction: column;
     gap: 16px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.8);
+    box-shadow: 0 12px 32px var(--shadow-strong);
 }
 
 .modal-title {
@@ -760,4 +739,11 @@ input[type="range"]::-moz-range-thumb {
     justify-content: flex-end;
     gap: 12px;
     margin-top: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+    }
 }

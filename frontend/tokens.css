@@ -1,0 +1,47 @@
+/* tokens.css — Shared fonts and theme variables for WayFinder launcher and Settings. */
+
+/* ── Locally bundled pixel fonts (no network call) ── */
+@font-face {
+    font-family: 'Silkscreen';
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url('fonts/Silkscreen.ttf') format('truetype');
+}
+
+@font-face {
+    font-family: 'VT323';
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url('fonts/VT323.ttf') format('truetype');
+}
+
+:root {
+    --bg: #0d1108;
+    --panel: #141b0d;
+    --card: #182210;
+    --line: #2a3a17;
+    --line-soft: rgba(42, 58, 23, 0.4);
+    --lime: #b8ff2c;
+    --lime-hover: rgba(184, 255, 44, 0.08);
+    --lime-notice: rgba(184, 255, 44, 0.12);
+    --text: #e4f4c8;
+    --muted: #8a9c70;
+    --danger: #ff5555;
+    --danger-border: rgba(255, 85, 85, 0.5);
+    --danger-bg: rgba(255, 85, 85, 0.05);
+    --warning: #ffb86c;
+    --overlay-bg: rgba(13, 17, 8, 0.90);
+    --overlay-bg-strong: rgba(13, 17, 8, 0.94);
+    --overlay-bg-modal: rgba(13, 17, 8, 0.88);
+    --shadow-soft: rgba(0, 0, 0, 0.6);
+    --shadow-strong: rgba(0, 0, 0, 0.8);
+    --hit-shield: rgba(0, 0, 0, 0.01);
+    --pixel: 'Silkscreen', monospace;
+    --body-font: 'VT323', monospace;
+    --anim-duration: 150ms;
+    --anim-stagger: 20ms;
+    --anim-easing: ease-out;
+    color-scheme: dark;
+}

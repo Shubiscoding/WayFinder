@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>WayFinder Settings</title>
+    <link rel="stylesheet" href="tokens.css">
     <link rel="stylesheet" href="settings.css">
     <script type="module" src="settings.js"></script>
 </head>
@@ -294,12 +295,12 @@
                         <div class="field-header">
                             <label for="gen-max-results-range">Maximum Search Results</label>
                             <div class="unit-box">
-                                <input type="number" id="gen-max-results-num" min="1" max="50">
+                                <input type="number" id="gen-max-results-num" min="1" max="10">
                                 <span>items</span>
                             </div>
                         </div>
-                        <input type="range" id="gen-max-results-range" min="1" max="50">
-                        <span class="field-hint">Upper limit of suggestions rendered in the launcher list (1–50 items).</span>
+                        <input type="range" id="gen-max-results-range" min="1" max="10">
+                        <span class="field-hint">Upper limit of suggestions returned in the launcher (1–10 items). The list shows 5 rows at a time and scrolls for items 6–10.</span>
                     </div>
                 </div>
             </section>
