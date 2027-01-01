@@ -9,26 +9,24 @@
 /* No scrollbars anywhere: this is a launcher, not a web page. */
 html, body { overflow: hidden; width: 100%; height: 100%; }
 
-/* A near-invisible background on html so fully-transparent pixels are not
-   click-through on Windows. The wallpaper is still visible (0.01 opacity).
-   body stays transparent; colour comes from .launcher. */
+/* A near-invisible background on html so any remaining transparent strip
+   (e.g. beside the open mode dropdown menu) captures clicks and dismisses
+   the launcher instead of behaving inconsistently on Windows. */
 html { background: var(--hit-shield); }
 
-/* Transparent body — the Tauri window is set to transparent:true so the
-   desktop shows through wherever the panel is not drawn. */
+/* Transparent body — the Tauri window is set to transparent:true and resized
+   to fit the visible panel so clicks outside reach the window behind. */
 body {
     display: flex;
     justify-content: center;
-    padding-top: 18vh;
     font: 22px/1.2 'VT323', monospace;
     color: var(--text);
     background: transparent;
-    /* No min-height: the window is exactly sized to its content. */
 }
 
 /* ── Launcher panel ── */
 .launcher {
-    width: min(640px, 92vw);
+    width: 100%;
     height: fit-content;
     background: var(--panel);
     border: 2px solid var(--lime);

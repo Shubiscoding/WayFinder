@@ -303,6 +303,32 @@ fn take_startup_warning(w: State<'_, StartupWarning>) -> Option<String> {
     w.0.lock().ok().and_then(|mut g| g.take())
 }
 
+const LAUNCHER_WIDTH_LOGICAL: f64 = 640.0;
+const LAUNCHER_MAX_HEIGHT_LOGICAL: f64 = 560.0;
+const LAUNCHER_MIN_HEIGHT_LOGICAL: f64 = 40.0;
+const LAUNCHER_TOP_OFFSET_LOGICAL: f64 = 101.0; // old padding-top: 18vh inside 560px
+
+/// Clamp launcher window height to sane logical bounds.
+fn clamp_launcher_height(height: f64) -> Result<f64, String> {
+    if !height.is_finite() {
+        return Err("Invalid launcher height".to_string());
+    }
+    Ok(height.clamp(LAUNCHER_MIN_HEIGHT_LOGICAL, LAUNCHER_MAX_HEIGHT_LOGICAL))
+}
+
+/// Resize the launcher OS window to match its visible panel height so clicks
+/// outside the panel reach the window behind instead of being swallowed.
+#[tauri::command]
+fn resize_launcher(window: tauri::WebviewWindow, height: f64) -> Result<(), String> {
+    if window.label() != "main" {
+        return Ok(());
+    }
+    let clamped = clamp_launcher_height(height)?;
+    window
+        .set_size(tauri::LogicalSize::new(LAUNCHER_WIDTH_LOGICAL, clamped))
+        .map_err(|e| format!("Could not resize launcher window: {e}"))
+}
+
 /// Hide the launcher window (Escape or click outside). The global hotkey
 /// shows it again.
 #[tauri::command]
@@ -1442,6 +1468,29 @@ fn main() {
             let app_h = app.handle().clone();
             let ls = Arc::clone(&last_shown_blur);
             if let Some(win) = app.get_webview_window("main") {
+                // Anchor the top of the OS window where `padding-top: 18vh` used to
+                // place .launcher inside the centered 720×560 window so dynamic
+                // resizing grows downward without moving the search bar.
+                if let (Ok(scale), Ok(pos)) = (win.scale_factor(), win.outer_position()) {
+                    let y_offset = (LAUNCHER_TOP_OFFSET_LOGICAL * scale).round() as i32;
+                    let mut new_y = pos.y + y_offset;
+                    let monitor = win
+                        .current_monitor()
+                        .ok()
+                        .flatten()
+                        .or_else(|| win.primary_monitor().ok().flatten());
+                    if let Some(monitor) = monitor {
+                        let work = monitor.work_area();
+                        let max_y = work.position.y
+                            + work.size.height as i32
+                            - (LAUNCHER_MAX_HEIGHT_LOGICAL * scale).round() as i32;
+                        new_y = new_y.clamp(work.position.y, max_y.max(work.position.y));
+                    }
+                    if let Err(e) = win.set_position(tauri::PhysicalPosition::new(pos.x, new_y)) {
+                        log::warn!("[main] Could not position launcher window: {e}");
+                    }
+                }
+
                 win.on_window_event(move |event| {
                     if let tauri::WindowEvent::Focused(false) = event {
                         if !hide_on_blur_flag.load(Ordering::Acquire) {
@@ -1681,6 +1730,7 @@ fn main() {
             conversion_targets,
             sync_status,
             take_startup_warning,
+            resize_launcher,
             hide_window,
             open_path,
             check_drag_path,
@@ -1706,6 +1756,16 @@ fn main() {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_clamp_launcher_height_bounds_and_invalid_values() {
+        assert_eq!(clamp_launcher_height(10.0).unwrap(), LAUNCHER_MIN_HEIGHT_LOGICAL);
+        assert_eq!(clamp_launcher_height(64.0).unwrap(), 64.0);
+        assert_eq!(clamp_launcher_height(900.0).unwrap(), LAUNCHER_MAX_HEIGHT_LOGICAL);
+        assert!(clamp_launcher_height(f64::NAN).is_err());
+        assert!(clamp_launcher_height(f64::INFINITY).is_err());
+        assert!(clamp_launcher_height(f64::NEG_INFINITY).is_err());
+    }
 
     #[test]
     fn test_drag_check_requires_indexed_existing_item_and_valid_png_icon() {

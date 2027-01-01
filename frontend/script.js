@@ -99,6 +99,36 @@ let maxResults = 8;        // configurable via General settings
 let searchTicket = 0;      // newest search wins
 let debounceTimer;
 
+// Window sizing — keep the OS window tightly fitted to the visible UI so
+// clicks outside the panel reach the window behind instead of being swallowed.
+const OVERLAY_HEIGHT = 560;
+const MAX_WINDOW_HEIGHT = 560;
+let lastWindowHeight = 0;
+
+function computeDesiredHeight() {
+    if (!errorBox.hidden || !loadingBox.hidden) return OVERLAY_HEIGHT;
+    let h = launcher.offsetHeight;
+    if (!menu.hidden) {
+        let menuTop = 0;
+        for (let node = menu; node; node = node.offsetParent) {
+            menuTop += node.offsetTop + (node === menu ? 0 : node.clientTop);
+        }
+        h = Math.max(h, menuTop + menu.offsetHeight);
+    }
+    return Math.min(MAX_WINDOW_HEIGHT, Math.max(1, Math.ceil(h)));
+}
+
+function syncWindowSize() {
+    if (errorBox.hidden && loadingBox.hidden && launcher.hidden) return;
+    const h = computeDesiredHeight();
+    if (h === lastWindowHeight) return;
+    lastWindowHeight = h;
+    invoke('resize_launcher', { height: h }).catch((err) => {
+        lastWindowHeight = 0;
+        console.warn('[resize]', err);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Error box
 // ---------------------------------------------------------------------------
@@ -107,17 +137,20 @@ let debounceTimer;
 function showError(message) {
     errorMsg.textContent = message;
     errorBox.hidden = false;
+    syncWindowSize();
     errorBox.focus();
 }
 
 errorClose.addEventListener('click', () => {
     errorBox.hidden = true;
+    syncWindowSize();
     input.focus();
 });
 
 errorBox.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         errorBox.hidden = true;
+        syncWindowSize();
         input.focus();
     }
 });
@@ -183,6 +216,7 @@ function renderLoading() {
     if (!top) {
         if (!loadingBox.hidden) {
             loadingBox.hidden = true;
+            syncWindowSize();
             input.focus();
         }
         return;
@@ -202,6 +236,7 @@ function renderLoading() {
 
     const wasHidden = loadingBox.hidden;
     loadingBox.hidden = false;
+    syncWindowSize();
     if (wasHidden) loadingBox.focus();
 }
 
@@ -706,6 +741,7 @@ function render(animate) {
 
     if (!items.length) {
         list.append(el('li', 'empty', COMMANDS[mode].empty));
+        syncWindowSize();
         return;
     }
 
@@ -719,6 +755,7 @@ function render(animate) {
         void list.offsetWidth;
         list.classList.add('enter');
     }
+    syncWindowSize();
 }
 
 function fitInput() {
@@ -801,11 +838,13 @@ function openMenu() {
     menu.hidden = false;
     chip.setAttribute('aria-expanded', 'true');
     setMenuIndex(KEYS.indexOf(mode));
+    syncWindowSize();
 }
 
 function closeMenu() {
     menu.hidden = true;
     chip.setAttribute('aria-expanded', 'false');
+    syncWindowSize();
 }
 
 function buildMenu() {
@@ -1010,14 +1049,13 @@ window.addEventListener('blur', () => {
 });
 
 // Click outside the panel → dismiss.
-// Treat the error box, loading screen and settings modal as "inside" — clicking them must not close the launcher.
+// Treat the error box and loading screen as "inside" — clicking them must not close the launcher.
 document.addEventListener('mousedown', (e) => {
     if (dragActive) return;
     if (!launcher.hidden
         && !launcher.contains(e.target)
         && !errorBox.contains(e.target)
-        && !loadingBox.contains(e.target)
-        && (!settingsBox || !settingsBox.contains(e.target))) {
+        && !loadingBox.contains(e.target)) {
         dismissLauncher();
     }
 });
@@ -1180,4 +1218,5 @@ if (tauriListen) {
 buildMenu();
 setMode('fil');
 initSync();
+document.fonts?.ready?.then(() => syncWindowSize());
 invoke('take_startup_warning').then((msg) => msg && showError(msg)).catch(() => {});
