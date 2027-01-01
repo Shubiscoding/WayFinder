@@ -16,9 +16,6 @@ pub struct ConverterEntry {
     pub from_extensions: &'static [&'static str],
     /// Supported output file extensions (lowercase, without dot).
     pub to_extensions: &'static [&'static str],
-    /// Descriptive name of the underlying tool or crate (e.g. "image crate").
-    #[allow(dead_code)]
-    pub tool_label: &'static str,
     /// Function executing the conversion.
     pub convert: ConvertFn,
 }
@@ -44,7 +41,6 @@ pub static CONVERTERS: &[ConverterEntry] = &[
     ConverterEntry {
         from_extensions: &["png", "jpg", "jpeg", "jfif", "webp", "bmp", "tiff", "tif"],
         to_extensions: &["png", "jpg", "jpeg", "jfif", "webp", "bmp", "tiff", "tif"],
-        tool_label: "image crate (pure Rust)",
         convert: image_conv::convert_image,
     },
 ];
@@ -54,15 +50,17 @@ pub fn find_converter(from_ext: &str, to_ext: &str) -> Option<&'static Converter
     CONVERTERS.iter().find(|entry| entry.matches(from_ext, to_ext))
 }
 
-/// Returns true if a conversion between these extensions is supported.
-#[allow(dead_code)]
-pub fn is_supported(from_ext: &str, to_ext: &str) -> bool {
-    find_converter(from_ext, to_ext).is_some()
-}
-
-/// All extensions supported as conversion sources (lowercase, without dot).
-pub fn supported_source_extensions() -> &'static [&'static str] {
-    &["png", "jpg", "jpeg", "jfif", "webp", "bmp", "tiff", "tif"]
+/// All extensions supported as conversion sources, derived from `CONVERTERS`.
+pub fn supported_source_extensions() -> Vec<&'static str> {
+    let mut exts = Vec::new();
+    for entry in CONVERTERS {
+        for &ext in entry.from_extensions {
+            if !exts.contains(&ext) {
+                exts.push(ext);
+            }
+        }
+    }
+    exts
 }
 
 /// Supported target extensions for a given source extension.

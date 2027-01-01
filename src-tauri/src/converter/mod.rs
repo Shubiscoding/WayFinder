@@ -110,7 +110,14 @@ pub fn convert_file(source_path: &str, target_name: &str) -> Result<ConversionRe
     }
 
     if let Err(e) = (converter.convert)(&src, &dest_path) {
-        let _ = std::fs::remove_file(&dest_path); // never leave a half-written file
+        if let Err(rm_err) = std::fs::remove_file(&dest_path)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "[converter] Could not remove partial output {}: {rm_err}",
+                dest_path.display()
+            );
+        }
         return Err(e);
     }
 

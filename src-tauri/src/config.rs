@@ -1,7 +1,7 @@
 // config.rs — User configuration for WayFinder.
 //
 // All user-editable settings live in ONE file in the app-data directory:
-//   %APPDATA%\WayFinder\config.json
+//   %APPDATA%\com.wayfinder.app\config.json
 //
 // The launcher works fully without the config file — missing or broken
 // config falls back to built-in defaults and shows an error box. Never crash.
@@ -221,8 +221,11 @@ pub fn validate_roots(roots: &mut Vec<String>) -> Result<(), String> {
     validate_roots_with_existing(roots, None, None)
 }
 
-/// Validates numeric bounds without hitting the filesystem.
+/// Validates numeric bounds and string formats without hitting the filesystem.
 pub fn validate_bounds(cfg: &Config) -> Result<(), String> {
+    if cfg.crawler.fallback_interval_secs < 10 {
+        return Err("Fallback check interval must be at least 10 seconds.".to_string());
+    }
     if cfg.animations.duration_ms > 2000 {
         return Err("Animation duration must be between 0 and 2000 ms.".to_string());
     }
@@ -232,8 +235,23 @@ pub fn validate_bounds(cfg: &Config) -> Result<(), String> {
     if cfg.animations.min_loading_screen_ms > 3000 {
         return Err("Minimum loading screen duration must be between 0 and 3000 ms.".to_string());
     }
-    if cfg.general.max_results < 1 || cfg.general.max_results > 50 {
-        return Err("Max results must be between 1 and 50.".to_string());
+    let easing = cfg.animations.easing.trim();
+    let valid_easing = matches!(
+        easing,
+        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out"
+    ) || (easing.starts_with("cubic-bezier(") && easing.ends_with(')'))
+        || (easing.starts_with("steps(") && easing.ends_with(')'));
+    if !valid_easing {
+        return Err(
+            "Animation easing must be linear, ease, ease-in, ease-out, ease-in-out, cubic-bezier(...), or steps(...)."
+                .to_string(),
+        );
+    }
+    if cfg.general.hotkey.trim().is_empty() {
+        return Err("Global hotkey cannot be empty.".to_string());
+    }
+    if cfg.general.max_results < 1 || cfg.general.max_results > 10 {
+        return Err("Max results must be between 1 and 10.".to_string());
     }
     Ok(())
 }
@@ -321,7 +339,13 @@ const V1_KEYS: &[&str] = &[
 
 fn backup_invalid_schema(dir: &Path, path: &Path, reason: &str) -> (Config, Option<String>) {
     let bak_path = dir.join("config.json.bak");
-    let _ = std::fs::copy(path, &bak_path);
+    if let Err(e) = std::fs::copy(path, &bak_path) {
+        log::warn!(
+            "[config] Could not back up invalid config from {} to {}: {e}",
+            path.display(),
+            bak_path.display()
+        );
+    }
     (
         Config::default(),
         Some(format!(
@@ -331,46 +355,36 @@ fn backup_invalid_schema(dir: &Path, path: &Path, reason: &str) -> (Config, Opti
     )
 }
 
-/// Migrate a v1 (flat) config JSON value into the v2 nested structure, preserving user values.
-fn migrate_v1_to_v2(v1_val: &serde_json::Value) -> Config {
-    let mut cfg = Config::default();
-
-    if let Some(roots) = v1_val.get("index_roots").and_then(|v| v.as_array()) {
-        cfg.crawler.roots = roots
-            .iter()
-            .filter_map(|r| r.as_str().map(String::from))
-            .collect();
+impl From<LegacyV1Config> for Config {
+    fn from(v1: LegacyV1Config) -> Self {
+        let mut cfg = Config::default();
+        if let Some(roots) = v1.index_roots {
+            cfg.crawler.roots = roots;
+        }
+        if let Some(dirs) = v1.exclude_dirs {
+            cfg.crawler.exclude_dirs = dirs;
+        }
+        if let Some(exts) = v1.exclude_extensions {
+            cfg.crawler.exclude_extensions = exts;
+        }
+        if let Some(skip) = v1.skip_dot_dirs {
+            cfg.crawler.skip_dot_dirs = skip;
+        }
+        if let Some(fb) = v1.fallback_interval_secs {
+            cfg.crawler.fallback_interval_secs = fb;
+        }
+        if let Some(hk) = v1.hotkey {
+            cfg.general.hotkey = hk;
+        }
+        if let Some(as_launch) = v1.autostart {
+            cfg.general.autostart = as_launch;
+        }
+        if let Some(hob) = v1.hide_on_blur {
+            cfg.general.hide_on_blur = hob;
+        }
+        cfg.version = CURRENT_VERSION;
+        cfg
     }
-    if let Some(dirs) = v1_val.get("exclude_dirs").and_then(|v| v.as_array()) {
-        cfg.crawler.exclude_dirs = dirs
-            .iter()
-            .filter_map(|d| d.as_str().map(String::from))
-            .collect();
-    }
-    if let Some(exts) = v1_val.get("exclude_extensions").and_then(|v| v.as_array()) {
-        cfg.crawler.exclude_extensions = exts
-            .iter()
-            .filter_map(|e| e.as_str().map(String::from))
-            .collect();
-    }
-    if let Some(skip) = v1_val.get("skip_dot_dirs").and_then(|v| v.as_bool()) {
-        cfg.crawler.skip_dot_dirs = skip;
-    }
-    if let Some(fb) = v1_val.get("fallback_interval_secs").and_then(|v| v.as_u64()) {
-        cfg.crawler.fallback_interval_secs = fb;
-    }
-    if let Some(hk) = v1_val.get("hotkey").and_then(|v| v.as_str()) {
-        cfg.general.hotkey = hk.to_string();
-    }
-    if let Some(as_launch) = v1_val.get("autostart").and_then(|v| v.as_bool()) {
-        cfg.general.autostart = as_launch;
-    }
-    if let Some(hob) = v1_val.get("hide_on_blur").and_then(|v| v.as_bool()) {
-        cfg.general.hide_on_blur = hob;
-    }
-
-    cfg.version = CURRENT_VERSION;
-    cfg
 }
 
 /// Load config from `config.json` in `dir`.
@@ -400,7 +414,13 @@ pub fn load(dir: &Path) -> (Config, Option<String>) {
         Ok(v) => v,
         Err(e) => {
             let bak_path = dir.join("config.json.bak");
-            let _ = std::fs::copy(&path, &bak_path);
+            if let Err(copy_err) = std::fs::copy(&path, &bak_path) {
+                log::warn!(
+                    "[config] Could not back up malformed JSON from {} to {}: {copy_err}",
+                    path.display(),
+                    bak_path.display()
+                );
+            }
             return (
                 Config::default(),
                 Some(format!(
@@ -435,16 +455,16 @@ pub fn load(dir: &Path) -> (Config, Option<String>) {
             if has_v2_section {
                 return backup_invalid_schema(dir, &path, "version 1 config contains v2 sections");
             }
-            if let Err(e) = serde_json::from_value::<LegacyV1Config>(val.clone()) {
-                return backup_invalid_schema(dir, &path, &e.to_string());
+            match serde_json::from_value::<LegacyV1Config>(val) {
+                Ok(v1) => (Config::from(v1), true),
+                Err(e) => return backup_invalid_schema(dir, &path, &e.to_string()),
             }
-            (migrate_v1_to_v2(&val), true)
         }
         None if has_v1_shape && !has_v2_section => {
-            if let Err(e) = serde_json::from_value::<LegacyV1Config>(val.clone()) {
-                return backup_invalid_schema(dir, &path, &e.to_string());
+            match serde_json::from_value::<LegacyV1Config>(val) {
+                Ok(v1) => (Config::from(v1), true),
+                Err(e) => return backup_invalid_schema(dir, &path, &e.to_string()),
             }
-            (migrate_v1_to_v2(&val), true)
         }
         None | Some(CURRENT_VERSION) => {
             match serde_json::from_value::<Config>(val) {
@@ -581,8 +601,8 @@ mod tests {
             "autostart": true
         }"#;
 
-        let val: serde_json::Value = serde_json::from_str(v1_json).unwrap();
-        let migrated = migrate_v1_to_v2(&val);
+        let v1: LegacyV1Config = serde_json::from_str(v1_json).unwrap();
+        let migrated = Config::from(v1);
 
         assert_eq!(migrated.version, 2);
         assert_eq!(migrated.crawler.roots, vec!["C:\\Projects"]);
@@ -648,7 +668,19 @@ mod tests {
         assert!(validate_config(&mut cfg).is_err());
 
         let mut cfg = Config::default();
-        cfg.general.max_results = 60;
+        cfg.general.max_results = 11;
+        assert!(validate_config(&mut cfg).is_err());
+
+        let mut cfg = Config::default();
+        cfg.crawler.fallback_interval_secs = 0;
+        assert!(validate_config(&mut cfg).is_err());
+
+        let mut cfg = Config::default();
+        cfg.general.hotkey = "   ".to_string();
+        assert!(validate_config(&mut cfg).is_err());
+
+        let mut cfg = Config::default();
+        cfg.animations.easing = "invalid-curve".to_string();
         assert!(validate_config(&mut cfg).is_err());
     }
 
@@ -697,14 +729,14 @@ mod tests {
                 "duration_ms": 350
             },
             "general": {
-                "max_results": 15
+                "max_results": 10
             }
         });
 
         let updated = apply_patch(&base, patch).expect("apply patch");
         assert_eq!(updated.animations.duration_ms, 350);
         assert_eq!(updated.animations.stagger_ms, 20); // untouched
-        assert_eq!(updated.general.max_results, 15);
+        assert_eq!(updated.general.max_results, 10);
         assert_eq!(updated.general.hotkey, "Alt+Space"); // untouched
     }
 
