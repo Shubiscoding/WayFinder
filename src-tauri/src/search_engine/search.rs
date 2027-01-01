@@ -12,7 +12,7 @@
 
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, Row, ToSql};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum suggestions shown in the launcher.
@@ -274,10 +274,9 @@ fn fetch_fuzzy(conn: &Connection, q: &str, is_dir: bool) -> Result<Vec<Candidate
     Ok(found)
 }
 
-fn sql_in_clause(allowed_exts: &[&str]) -> String {
-    allowed_exts
-        .iter()
-        .map(|e| format!("'{}'", e.replace('\'', "''").to_lowercase()))
+fn ext_placeholders(count: usize, start_index: usize) -> String {
+    (0..count)
+        .map(|i| format!("?{}", start_index + i))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -291,7 +290,8 @@ fn fetch_prefix_convertible(
         return Ok(vec![]);
     }
     let upper = format!("{q}\u{10FFFF}");
-    let in_clause = sql_in_clause(allowed_exts);
+    let lowered_exts: Vec<String> = allowed_exts.iter().map(|e| e.to_lowercase()).collect();
+    let in_clause = ext_placeholders(lowered_exts.len(), 4);
 
     let sql = format!(
         "SELECT name, path, extension, is_dir, modified_at
@@ -302,12 +302,20 @@ fn fetch_prefix_convertible(
          LIMIT ?3"
     );
 
+    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(3 + lowered_exts.len());
+    params.push(&q);
+    params.push(&upper);
+    params.push(&PREFIX_FETCH);
+    for ext in &lowered_exts {
+        params.push(ext);
+    }
+
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Could not prepare the convertible file search: {e}"))?;
 
     let rows = stmt
-        .query_map(params![q, upper, PREFIX_FETCH], row_to_candidate)
+        .query_map(params.as_slice(), row_to_candidate)
         .map_err(|e| format!("Could not run the convertible file search: {e}"))?;
 
     let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
@@ -323,7 +331,8 @@ fn fetch_contains_convertible(
         return Ok(vec![]);
     }
     let pattern = format!("%{}%", escape_like(q));
-    let in_clause = sql_in_clause(allowed_exts);
+    let lowered_exts: Vec<String> = allowed_exts.iter().map(|e| e.to_lowercase()).collect();
+    let in_clause = ext_placeholders(lowered_exts.len(), 3);
 
     let sql = format!(
         "SELECT name, path, extension, is_dir, modified_at
@@ -334,12 +343,19 @@ fn fetch_contains_convertible(
          LIMIT ?2"
     );
 
+    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(2 + lowered_exts.len());
+    params.push(&pattern);
+    params.push(&CONTAINS_FETCH);
+    for ext in &lowered_exts {
+        params.push(ext);
+    }
+
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Could not prepare the convertible file search: {e}"))?;
 
     let rows = stmt
-        .query_map(params![pattern, CONTAINS_FETCH], row_to_candidate)
+        .query_map(params.as_slice(), row_to_candidate)
         .map_err(|e| format!("Could not run the convertible file search: {e}"))?;
 
     let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
@@ -361,7 +377,8 @@ fn fetch_fuzzy_convertible(
             .collect::<Vec<_>>()
             .join("%")
     );
-    let in_clause = sql_in_clause(allowed_exts);
+    let lowered_exts: Vec<String> = allowed_exts.iter().map(|e| e.to_lowercase()).collect();
+    let in_clause = ext_placeholders(lowered_exts.len(), 3);
 
     let sql = format!(
         "SELECT name, path, extension, is_dir, modified_at
@@ -372,12 +389,19 @@ fn fetch_fuzzy_convertible(
          LIMIT ?2"
     );
 
+    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(2 + lowered_exts.len());
+    params.push(&pattern);
+    params.push(&FUZZY_FETCH);
+    for ext in &lowered_exts {
+        params.push(ext);
+    }
+
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Could not prepare fuzzy search: {e}"))?;
 
     let rows = stmt
-        .query_map(params![pattern, FUZZY_FETCH], row_to_candidate)
+        .query_map(params.as_slice(), row_to_candidate)
         .map_err(|e| format!("Could not run fuzzy search: {e}"))?;
 
     let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
@@ -497,5 +521,42 @@ mod tests {
         assert!(names.contains(&"Lemon.png"));
         assert!(!names.contains(&"Lemon.txt")); // .txt must be excluded
         assert!(!names.contains(&"Folder Lemon")); // directories must be excluded
+    }
+
+    #[test]
+    fn test_search_convertible_binds_extensions_safely() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                name        TEXT NOT NULL,
+                name_lower  TEXT NOT NULL,
+                path        TEXT NOT NULL UNIQUE,
+                parent      TEXT,
+                extension   TEXT,
+                is_dir      INTEGER NOT NULL DEFAULT 0,
+                created_at  INTEGER,
+                modified_at INTEGER
+            );
+            CREATE INDEX idx_files_kind_name ON files (is_dir, name_lower);"
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO files (name, name_lower, path, extension, is_dir) VALUES
+             ('my_lemon.PNG', 'my_lemon.png', 'C:/Pictures/my_lemon.PNG', 'PNG', 0),
+             ('l_m_n.jpg', 'l_m_n.jpg', 'C:/Pictures/l_m_n.jpg', 'jpg', 0),
+             ('Lemon.txt', 'lemon.txt', 'C:/Documents/Lemon.txt', 'txt', 0);",
+            [],
+        ).unwrap();
+
+        // Uppercase extension + injection-like extension string must be bound safely.
+        let allowed = &["PNG", "JPG", "txt' OR '1'='1"];
+        // Exercises prefix, contains ("my_lemon"), and fuzzy ("lmn" -> "l_m_n") paths.
+        let hits = search_convertible(&conn, "lmn", allowed).unwrap();
+        assert_eq!(hits.len(), 2);
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert!(names.contains(&"my_lemon.PNG"));
+        assert!(names.contains(&"l_m_n.jpg"));
+        assert!(!names.contains(&"Lemon.txt"));
     }
 }

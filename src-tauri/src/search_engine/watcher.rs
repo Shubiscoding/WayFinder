@@ -247,9 +247,8 @@ fn handle_path_change(
     }
     let path_str = paths::normalize_path(&path.to_string_lossy());
 
-    // symlink_metadata: never follow links (matches the crawler's rule and
-    // makes symlink cycles impossible).
-    let meta = match std::fs::symlink_metadata(path) {
+    // Follow symlinks/junctions only when configured (matches the crawler's rule).
+    let meta = match crawler::path_metadata(path, filters.follow_symlinks) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if database::is_indexed(tx.conn(), &path_str) {
@@ -398,5 +397,60 @@ mod tests {
         drop(conn2);
         drop(conn1);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_follow_symlinks_true_keeps_junction_as_dir_on_watcher_event() {
+        let base = std::env::temp_dir().join(format!("wf_test_watch_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let target = base.join("target_dir");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("inside.txt"), "hello").unwrap();
+
+        let junction = root.join("linked_dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        let db_path = base.join("watch_sym.db");
+        let conn = database::open(&db_path).unwrap();
+        database::create_table(&conn).unwrap();
+        drop(conn);
+
+        let filters = Filters {
+            follow_symlinks: true,
+            ..Filters::default()
+        };
+        crawler::run_crawl(&db_path, std::slice::from_ref(&root), &filters, |_| {}).unwrap();
+
+        let conn = database::open(&db_path).unwrap();
+        let mut tx = BatchTx::new(&conn);
+        let mut err_log = RateLimitedLog::new(Duration::from_secs(5));
+        handle_path_change(&mut tx, &junction, std::slice::from_ref(&root), &filters, &mut err_log);
+        tx.finish();
+
+        let j_is_dir: i64 = conn
+            .query_row(
+                "SELECT is_dir FROM files WHERE path = ?1",
+                [&paths::normalize_path(&junction.to_string_lossy())],
+                |r| r.get(0),
+            )
+            .expect("junction row should remain indexed");
+        assert_eq!(j_is_dir, 1, "junction must stay is_dir = 1 when follow_symlinks is true");
+        assert!(database::is_indexed(&conn, &junction.join("inside.txt").to_string_lossy()));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&base);
     }
 }

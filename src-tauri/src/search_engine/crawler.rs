@@ -200,7 +200,7 @@ impl Filters {
         if !is_dir && self.is_file_extension_skipped(path) {
             return true;
         }
-        if !self.include_hidden && is_hidden_in_roots(path, roots) {
+        if !self.include_hidden && is_hidden_in_roots(path, roots, self.follow_symlinks) {
             return true;
         }
         false
@@ -260,16 +260,28 @@ pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
     false
 }
 
-/// Returns true if the path itself is marked hidden on Windows (never follows symlinks/junctions).
-pub fn is_path_hidden(path: &Path) -> bool {
+/// Fetch metadata following symlinks/junctions only when `follow_symlinks` is true,
+/// matching `WalkDir::follow_links(follow_symlinks)`.
+pub fn path_metadata(path: &Path, follow_symlinks: bool) -> std::io::Result<std::fs::Metadata> {
+    if follow_symlinks {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    }
+}
+
+/// Returns true if the path itself is marked hidden on Windows.
+/// Follows symlinks/junctions only when `follow_symlinks` is true.
+pub fn is_path_hidden(path: &Path, follow_symlinks: bool) -> bool {
     #[cfg(windows)]
     {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if let Ok(meta) = path_metadata(path, follow_symlinks) {
             return meta.file_attributes() & 0x2 != 0;
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = follow_symlinks;
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             return name.starts_with('.');
         }
@@ -278,15 +290,15 @@ pub fn is_path_hidden(path: &Path) -> bool {
 }
 
 /// True if `path` or any component below its root is hidden, checking top-down
-/// from the root and stopping at the first hidden component (using `symlink_metadata`).
-pub fn is_hidden_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+/// from the root and stopping at the first hidden component.
+pub fn is_hidden_in_roots(path: &Path, roots: &[PathBuf], follow_symlinks: bool) -> bool {
     let Some((norm_root, rel_comps)) = relative_components_ci(path, roots) else {
-        return is_path_hidden(path);
+        return is_path_hidden(path, follow_symlinks);
     };
     let mut cur = norm_root;
     for comp in rel_comps {
         cur.push(comp);
-        if is_path_hidden(&cur) {
+        if is_path_hidden(&cur, follow_symlinks) {
             return true;
         }
     }
