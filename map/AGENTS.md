@@ -24,9 +24,8 @@ Source code in `../` is the source of truth; this map cites it and never duplica
 | Product / doc word | Actual code / file name | Note |
 |---|---|---|
 | Settings window | `settings` WebviewWindow (`../frontend/settings.html`, `open_settings_window`) | Live editable 4-tab window. |
-| Settings modal | `#settings-box` (`../frontend/index.html`), `openSettings()`, `open-settings` listener | **Ghost** leftover from v1 read-only modal. |
 | Command prefix (`fil:`, `fol:`, `app:`, `con:`, `bow:`, `sys:`) | Chip label (`#fil`, `#fol`, ...) in `COMMANDS` (`../frontend/script.js`) | Settings nav tags also use `#` (`#anim`, `#craw`, `#gen`, `#info`). |
 | Web search | `bow:` (`searchWeb`, DuckDuckGo) | Opens default browser via `open_url`. |
-| App data folder | `%APPDATA%\com.wayfinder.app\` (`../src-tauri/tauri.conf.json`) | Stale comment in `config.rs:4` says `%APPDATA%\WayFinder\`. |
-| `Reindex` vs `Rebuild` | `reindex_crawler` vs `rebuild_index` (`../src-tauri/src/main.rs`) | Reindex reconciles in place; Rebuild wipes `files` and re-crawls. |
+| App data folder | `%APPDATA%\com.wayfinder.app\` (`../src-tauri/tauri.conf.json`) | Matches Tauri identifier `com.wayfinder.app`. |
+| `Reindex` vs `Rebuild` | `reindex_crawler` vs `rebuild_index` (`../src-tauri/src/main.rs`) | Reindex reconciles in place; Rebuild crawls into `files_staging` and swaps atomically on success. |
 | Crawler `roots` | `config.crawler.roots` (Config v2) | Legacy v1 flat field was `index_roots`. |
