@@ -20,12 +20,13 @@ use search_engine::{crawler, database, reconcile, search, watcher};
 
 use rusqlite::Connection;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
@@ -40,16 +41,50 @@ struct LastShown(Arc<Mutex<Instant>>);
 /// hide the launcher window (which would cancel the OS drag).
 struct DragActive(Arc<AtomicBool>);
 
+/// Signals the 30-second `--autostart` login delay to exit immediately when a
+/// manual reindex or rebuild is triggered.
+#[derive(Clone)]
+pub struct StartupWaitCancel(pub Arc<(Mutex<bool>, Condvar)>);
+
+fn cancel_startup_wait(cancel: &StartupWaitCancel) {
+    let (lock, cvar) = &*cancel.0;
+    if let Ok(mut cancelled) = lock.lock() {
+        *cancelled = true;
+        cvar.notify_all();
+    }
+}
+
+fn emit_logged<S: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: S) {
+    if let Err(e) = app.emit(event, payload) {
+        log::warn!("[main] Failed to emit event '{event}': {e}");
+    }
+}
+
+fn current_max_results(config: &State<'_, AppConfig>) -> usize {
+    config
+        .0
+        .lock()
+        .map(|cfg| cfg.general.max_results)
+        .unwrap_or(8)
+}
+
 /// Single unified launcher activation path.
 /// Records last_shown timestamp, unhides window, requests OS focus, and notifies frontend.
 pub fn show_launcher(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<LastShown>() {
-        let _ = state.0.lock().map(|mut t| *t = Instant::now());
+        match state.0.lock() {
+            Ok(mut t) => *t = Instant::now(),
+            Err(e) => log::warn!("[main] Could not update LastShown timestamp: {e}"),
+        }
     }
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = app.emit("launcher-shown", ());
+        if let Err(e) = window.show() {
+            log::warn!("[main] Could not show launcher window: {e}");
+        }
+        if let Err(e) = window.set_focus() {
+            log::warn!("[main] Could not focus launcher window: {e}");
+        }
+        emit_logged(app, "launcher-shown", ());
     }
 }
 
@@ -130,15 +165,6 @@ pub struct SyncStatus {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct SyncProgressEvent {
-    pub phase: SyncPhase,
-    pub processed: u64,
-    pub total: Option<u64>,
-    pub elapsed_ms: u64,
-    pub wait_remaining_s: Option<u32>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
 pub struct SyncCompleteEvent {
     pub elapsed_ms: u64,
     pub error: Option<String>,
@@ -157,12 +183,6 @@ pub struct SyncState(pub Arc<Mutex<SyncStateInner>>);
 
 /// A one-shot message the frontend shows in the error box at startup.
 struct StartupWarning(Mutex<Option<String>>);
-
-#[derive(serde::Serialize)]
-struct IndexStatus {
-    has_rows: bool,
-    complete: bool,
-}
 
 // ---------------------------------------------------------------------------
 // Tauri commands (called from JS with `invoke`)
@@ -188,43 +208,49 @@ fn sync_status(sync: State<'_, SyncState>) -> Result<SyncStatus, String> {
     })
 }
 
-/// Search for files matching `query`. Returns up to 5 ranked results.
+/// Search for files matching `query`. Returns up to `general.max_results` ranked results.
 #[tauri::command(async)]
 fn search_files(
     query: String,
     db: State<'_, Db>,
+    config: State<'_, AppConfig>,
 ) -> Result<Vec<search::SearchHit>, String> {
+    let max_results = current_max_results(&config);
     let conn = db
         .0
         .lock()
         .map_err(|e| format!("The file index is busy, try again: {e}"))?;
-    search::search_files(&conn, &query)
+    search::search_files(&conn, &query, max_results)
 }
 
-/// Search for folders matching `query`. Returns up to 5 ranked results.
+/// Search for folders matching `query`. Returns up to `general.max_results` ranked results.
 #[tauri::command(async)]
 fn search_folders(
     query: String,
     db: State<'_, Db>,
+    config: State<'_, AppConfig>,
 ) -> Result<Vec<search::SearchHit>, String> {
+    let max_results = current_max_results(&config);
     let conn = db
         .0
         .lock()
         .map_err(|e| format!("The file index is busy, try again: {e}"))?;
-    search::search_folders(&conn, &query)
+    search::search_folders(&conn, &query, max_results)
 }
 
-/// Search for installed desktop applications matching `query`. Returns up to 5 ranked results.
+/// Search for installed desktop applications matching `query`. Returns up to `general.max_results` ranked results.
 #[tauri::command(async)]
 fn search_apps(
     query: String,
     db: State<'_, Db>,
+    config: State<'_, AppConfig>,
 ) -> Result<Vec<search_engine::apps::AppHit>, String> {
+    let max_results = current_max_results(&config);
     let conn = db
         .0
         .lock()
         .map_err(|e| format!("The file index is busy, try again: {e}"))?;
-    search_engine::apps::search_apps(&conn, &query)
+    search_engine::apps::search_apps(&conn, &query, max_results)
 }
 
 /// Launch an installed desktop application by its ID.
@@ -253,31 +279,23 @@ fn launch_app(
         })?;
 
     // Record usage count for future ranking
-    if let Ok(conn) = db.0.lock() {
-        let _ = search_engine::apps::record_app_usage(&conn, id);
+    match db.0.lock() {
+        Ok(conn) => {
+            if let Err(e) = search_engine::apps::record_app_usage(&conn, id) {
+                log::warn!("[main] Could not record app usage for id {id}: {e}");
+            }
+        }
+        Err(e) => log::warn!("[main] Could not lock DB to record app usage for id {id}: {e}"),
     }
 
     // Hide the launcher window after a successful launch
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
+    if let Some(w) = app.get_webview_window("main")
+        && let Err(e) = w.hide()
+    {
+        log::warn!("[main] Could not hide launcher window after launching app: {e}");
     }
 
     Ok(())
-}
-
-#[tauri::command(async)]
-fn index_status(db: State<'_, Db>, done: State<'_, CrawlDone>) -> Result<IndexStatus, String> {
-    let conn = db
-        .0
-        .lock()
-        .map_err(|e| format!("The file index is busy, try again: {e}"))?;
-    let has_rows: i64 = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))
-        .map_err(|e| format!("Could not check the file index: {e}"))?;
-    Ok(IndexStatus {
-        has_rows: has_rows != 0,
-        complete: done.0.load(Ordering::Acquire),
-    })
 }
 
 #[tauri::command]
@@ -384,8 +402,10 @@ fn set_drag_active(
         if let Ok(mut t) = last_shown.0.lock() {
             *t = Instant::now();
         }
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.set_focus();
+        if let Some(window) = app.get_webview_window("main")
+            && let Err(e) = window.set_focus()
+        {
+            log::warn!("[main] Could not refocus launcher window after drag: {e}");
         }
     }
 }
@@ -405,13 +425,15 @@ fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
 fn search_convertible(
     query: String,
     db: State<'_, Db>,
+    config: State<'_, AppConfig>,
 ) -> Result<Vec<search::SearchHit>, String> {
+    let max_results = current_max_results(&config);
     let conn = db
         .0
         .lock()
         .map_err(|e| format!("The file index is busy, try again: {e}"))?;
     let allowed = converter::registry::supported_source_extensions();
-    search::search_convertible(&conn, &query, allowed)
+    search::search_convertible(&conn, &query, &allowed, max_results)
 }
 
 /// Supported target extensions for a given source extension.
@@ -456,9 +478,33 @@ fn apply_and_save_config(
     app: &tauri::AppHandle,
     data_dir: &std::path::Path,
     cfg_lock: &mut Config,
-    updated: Config,
+    mut updated: Config,
 ) -> Result<Config, String> {
     let old_cfg = cfg_lock.clone();
+    let mut autostart_warning: Option<String> = None;
+
+    if old_cfg.general.autostart != updated.general.autostart {
+        let autostart_mgr = app.autolaunch();
+        let os_res = if updated.general.autostart {
+            autostart_mgr.enable()
+        } else {
+            autostart_mgr.disable()
+        };
+        if let Err(e) = os_res {
+            let action = if updated.general.autostart { "enable" } else { "disable" };
+            let msg = format!(
+                "Other settings were saved, but Windows could not {action} launch at startup: {e}. \
+                 The startup setting was kept at its previous value."
+            );
+            log::warn!("[main] {msg}");
+            updated.general.autostart = old_cfg.general.autostart;
+            autostart_warning = Some(msg);
+        } else if updated.general.autostart {
+            log::info!("[main] Autostart enabled via settings.");
+        } else {
+            log::info!("[main] Autostart disabled via settings.");
+        }
+    }
 
     if old_cfg.general.hotkey != updated.general.hotkey {
         let new_str = updated.general.hotkey.trim();
@@ -493,14 +539,17 @@ fn apply_and_save_config(
             })?;
 
             if let Err(save_err) = config::save(data_dir, &updated) {
-                let _ = app.global_shortcut().unregister(new_shortcut);
+                if let Err(unreg_err) = app.global_shortcut().unregister(new_shortcut) {
+                    log::warn!("[main] Could not roll back hotkey '{new_str}': {unreg_err}");
+                }
                 return Err(save_err);
             }
 
             if old_was_registered
                 && let Some(old_sc) = old_shortcut_opt
+                && let Err(unreg_err) = app.global_shortcut().unregister(old_sc)
             {
-                let _ = app.global_shortcut().unregister(old_sc);
+                log::warn!("[main] Could not unregister previous hotkey: {unreg_err}");
             }
             log::info!("[main] Registered updated hotkey '{new_str}'");
         }
@@ -508,26 +557,14 @@ fn apply_and_save_config(
         config::save(data_dir, &updated)?;
     }
 
-    if old_cfg.general.autostart != updated.general.autostart {
-        let autostart_mgr = app.autolaunch();
-        if updated.general.autostart {
-            if let Err(e) = autostart_mgr.enable() {
-                log::warn!("[main] Failed to enable autostart: {e}");
-            } else {
-                log::info!("[main] Autostart enabled via settings.");
-            }
-        } else if let Err(e) = autostart_mgr.disable() {
-            log::warn!("[main] Failed to disable autostart: {e}");
-        } else {
-            log::info!("[main] Autostart disabled via settings.");
-        }
-    }
-
     *cfg_lock = updated.clone();
     if let Some(hob) = app.try_state::<HideOnBlur>() {
         hob.0.store(updated.general.hide_on_blur, Ordering::Release);
     }
-    let _ = app.emit("config-changed", &updated);
+    emit_logged(app, "config-changed", &updated);
+    if let Some(warn_msg) = autostart_warning {
+        emit_logged(app, "config-warning", warn_msg);
+    }
     Ok(updated)
 }
 
@@ -585,42 +622,17 @@ fn reset_config(
     apply_and_save_config(&app, &data_dir, &mut cfg_lock, updated)
 }
 
-/// Open a native folder picker dialog and return the chosen path.
+/// Open a native folder picker dialog via `tauri-plugin-dialog` and return the chosen path.
 #[tauri::command(async)]
-fn pick_folder() -> Result<Option<String>, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let script = r#"
-            Add-Type -AssemblyName System.Windows.Forms
-            $f = New-Object System.Windows.Forms.FolderBrowserDialog
-            $f.Description = 'Select folder to index'
-            $f.ShowNewFolderButton = $true
-            if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                Write-Output $f.SelectedPath
-            }
-        "#;
-        let output = Command::new("powershell")
-            .args(["-Sta", "-NoProfile", "-NonInteractive", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed to open folder picker: {e}"))?;
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if path.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(path))
-            }
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(None)
+fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .set_title("Select folder to index")
+        .blocking_pick_folder();
+    match selected {
+        Some(file_path) => Ok(Some(file_path.to_string())),
+        None => Ok(None),
     }
 }
 
@@ -644,9 +656,15 @@ fn open_config(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        if let Err(e) = win.unminimize() {
+            log::warn!("[main] Could not unminimize settings window: {e}");
+        }
+        if let Err(e) = win.show() {
+            log::warn!("[main] Could not show settings window: {e}");
+        }
+        if let Err(e) = win.set_focus() {
+            log::warn!("[main] Could not focus settings window: {e}");
+        }
     } else {
         tauri::WebviewWindowBuilder::new(
             &app,
@@ -659,6 +677,8 @@ fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
         .center()
         .decorations(true)
         .resizable(true)
+        .transparent(false)
+        .shadow(true)
         .build()
         .map_err(|e| format!("Could not open settings window: {e}"))?;
     }
@@ -862,9 +882,10 @@ fn make_sync_progress_cb(
             st.processed = processed;
             st.total = total;
         }
-        let _ = app_h.emit(
+        emit_logged(
+            &app_h,
             "sync-progress",
-            SyncProgressEvent {
+            SyncStatus {
                 phase,
                 processed,
                 total,
@@ -873,7 +894,8 @@ fn make_sync_progress_cb(
             },
         );
         if emit_index_progress {
-            let _ = app_h.emit(
+            emit_logged(
+                &app_h,
                 "index-progress",
                 serde_json::json!({
                     "scanned": processed,
@@ -884,21 +906,32 @@ fn make_sync_progress_cb(
     }
 }
 
-fn prune_filtered_extensions(db_path: &std::path::Path, filters: &crawler::Filters) {
+fn prune_filtered_extensions(
+    db_path: &std::path::Path,
+    filters: &crawler::Filters,
+) -> Result<(), String> {
     if filters.exclude_extensions.is_empty() && filters.include_extensions.is_empty() {
-        return;
+        return Ok(());
     }
-    let Ok(mut conn) = database::open(db_path) else {
-        return;
-    };
-    let Ok(tx) = conn.transaction() else {
-        return;
-    };
+    let mut conn = database::open(db_path).map_err(|e| {
+        let msg = format!("Could not open database to prune filtered extensions: {e}");
+        log::error!("[prune] {msg}");
+        msg
+    })?;
+    let tx = conn.transaction().map_err(|e| {
+        let msg = format!("Could not start transaction to prune filtered extensions: {e}");
+        log::error!("[prune] {msg}");
+        msg
+    })?;
     for ext in &filters.exclude_extensions {
-        let _ = tx.execute(
+        if let Err(e) = tx.execute(
             "DELETE FROM files WHERE extension = ?1 COLLATE NOCASE AND is_dir = 0;",
             [ext],
-        );
+        ) {
+            let msg = format!("Could not prune excluded extension '.{ext}': {e}");
+            log::error!("[prune] {msg}");
+            return Err(msg);
+        }
     }
     if !filters.include_extensions.is_empty() {
         let placeholders = filters
@@ -917,20 +950,77 @@ fn prune_filtered_extensions(db_path: &std::path::Path, filters: &crawler::Filte
             .iter()
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
-        let _ = tx.execute(&sql, params.as_slice());
+        if let Err(e) = tx.execute(&sql, params.as_slice()) {
+            let msg = format!("Could not prune files outside include_extensions: {e}");
+            log::error!("[prune] {msg}");
+            return Err(msg);
+        }
     }
-    let _ = tx.commit();
+    tx.commit().map_err(|e| {
+        let msg = format!("Could not commit extension pruning transaction: {e}");
+        log::error!("[prune] {msg}");
+        msg
+    })
 }
 
-/// Run crawler reindex according to current configuration:
-/// 1. Stops watcher and periodic fallback to release locks and avoid stale-root pruning.
-/// 2. Reconciles configured roots against database under the new filters (without committing
-///    extension deletions beforehand, so failure leaves the existing index untouched).
-/// 3. Prunes newly excluded extensions and updates active policy on success.
-/// 4. Syncs desktop apps and restarts watcher and periodic fallback.
-#[tauri::command(async)]
+#[derive(Clone, Copy)]
+enum SyncJobKind {
+    Reindex,
+    Rebuild,
+}
+
+fn finish_sync_job(
+    app_h: &tauri::AppHandle,
+    sync_arc: &Arc<Mutex<SyncStateInner>>,
+    done_arc: &Arc<AtomicBool>,
+    elapsed_ms: u64,
+    error: Option<String>,
+) {
+    if let Ok(mut st) = sync_arc.lock() {
+        st.phase = SyncPhase::Ready;
+    }
+    done_arc.store(true, Ordering::Release);
+    emit_logged(app_h, "sync-complete", SyncCompleteEvent { elapsed_ms, error });
+}
+
+fn emit_sync_start(
+    app_h: &tauri::AppHandle,
+    sync_arc: &Arc<Mutex<SyncStateInner>>,
+    phase: SyncPhase,
+    total: Option<u64>,
+    sync_start: Instant,
+) {
+    if let Ok(mut st) = sync_arc.lock() {
+        st.phase = phase;
+        st.started_at = Some(sync_start);
+        st.wait_remaining_s = None;
+        st.processed = 0;
+        st.total = total;
+    }
+    emit_logged(
+        app_h,
+        "sync-progress",
+        SyncStatus {
+            phase,
+            processed: 0,
+            total,
+            elapsed_ms: 0,
+            wait_remaining_s: None,
+        },
+    );
+    emit_logged(
+        app_h,
+        "index-progress",
+        serde_json::json!({
+            "scanned": 0,
+            "total": total,
+        }),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
-fn reindex_crawler(
+fn spawn_sync_job(
+    kind: SyncJobKind,
     app: tauri::AppHandle,
     config: State<'_, AppConfig>,
     watcher_state: State<'_, WatcherState>,
@@ -939,7 +1029,11 @@ fn reindex_crawler(
     reindexing_guard: State<'_, ReindexingGuard>,
     sync_state: State<'_, SyncState>,
     crawl_done: State<'_, CrawlDone>,
+    wait_cancel: State<'_, StartupWaitCancel>,
 ) -> Result<(), String> {
+    // Cancel any pending 30-second `--autostart` login delay so manual requests run immediately.
+    cancel_startup_wait(&wait_cancel);
+
     if reindexing_guard
         .0
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -974,77 +1068,94 @@ fn reindex_crawler(
                     &fallback_arc,
                     &guard_for_monitors,
                 );
-                if let Ok(mut st) = sync_arc.lock() {
-                    st.phase = SyncPhase::Ready;
-                }
-                done_arc.store(true, Ordering::Release);
-                let _ = app_h.emit("sync-complete", SyncCompleteEvent {
-                    elapsed_ms: 0,
-                    error: Some(err),
-                });
+                finish_sync_job(&app_h, &sync_arc, &done_arc, 0, Some(err));
                 return;
             }
         };
 
-        // 2. Run reconcile on roots
         let sync_start = Instant::now();
-        let total_rows: u64 = database::open(&ctx.db_path)
-            .and_then(|conn| conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0)))
-            .unwrap_or(0)
-            .max(0) as u64;
-
-        if let Ok(mut st) = sync_arc.lock() {
-            st.phase = SyncPhase::Reconciling;
-            st.started_at = Some(sync_start);
-            st.wait_remaining_s = None;
-            st.processed = 0;
-            st.total = Some(total_rows);
-        }
-
-        let _ = app_h.emit(
-            "sync-progress",
-            SyncProgressEvent {
-                phase: SyncPhase::Reconciling,
-                processed: 0,
-                total: Some(total_rows),
-                elapsed_ms: 0,
-                wait_remaining_s: None,
-            },
-        );
-        let _ = app_h.emit("index-progress", serde_json::json!({
-            "scanned": 0,
-            "total": total_rows,
-        }));
-
-        let mut progress_cb = make_sync_progress_cb(
-            app_h.clone(),
-            Arc::clone(&sync_arc),
-            sync_start,
-            SyncPhase::Reconciling,
-            true,
-        );
-        let rec_res = reconcile::run_startup_reconcile(
-            &ctx.db_path,
-            &ctx.new_policy.roots,
-            &ctx.new_policy.filters,
-            |processed, total| progress_cb(processed, Some(total)),
-        );
-
-        let apps_sync_res = search_engine::apps::sync_apps_at(&ctx.db_path);
-
-        let total_elapsed_ms = sync_start.elapsed().as_millis() as u64;
-        let sync_error = match (&rec_res, &apps_sync_res) {
-            (Ok(()), Ok(_)) => None,
-            (Err(e), _) => Some(e.clone()),
-            (Ok(()), Err(e)) => Some(e.clone()),
+        let job_res: Result<(), String> = match kind {
+            SyncJobKind::Reindex => {
+                let total_rows: u64 = database::open(&ctx.db_path)
+                    .and_then(|conn| {
+                        conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))
+                    })
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                emit_sync_start(
+                    &app_h,
+                    &sync_arc,
+                    SyncPhase::Reconciling,
+                    Some(total_rows),
+                    sync_start,
+                );
+                let mut progress_cb = make_sync_progress_cb(
+                    app_h.clone(),
+                    Arc::clone(&sync_arc),
+                    sync_start,
+                    SyncPhase::Reconciling,
+                    true,
+                );
+                reconcile::run_startup_reconcile(
+                    &ctx.db_path,
+                    &ctx.new_policy.roots,
+                    &ctx.new_policy.filters,
+                    |processed, total| progress_cb(processed, Some(total)),
+                )
+                .and_then(|()| prune_filtered_extensions(&ctx.db_path, &ctx.new_policy.filters))
+            }
+            SyncJobKind::Rebuild => {
+                // Verify every configured root exists AND is readable before crawling.
+                if ctx.new_policy.roots.is_empty() {
+                    Err("No index roots could be resolved; index rebuild aborted.".to_string())
+                } else if let Some(err) = ctx.new_policy.roots.iter().find_map(|r| {
+                    if !r.is_dir() {
+                        Some(format!(
+                            "Cannot rebuild index while root \"{}\" is offline or unavailable.",
+                            r.display()
+                        ))
+                    } else if let Err(e) = std::fs::read_dir(r) {
+                        Some(format!(
+                            "Cannot rebuild index because root \"{}\" is unreadable: {e}",
+                            r.display()
+                        ))
+                    } else {
+                        None
+                    }
+                }) {
+                    Err(err)
+                } else {
+                    emit_sync_start(&app_h, &sync_arc, SyncPhase::Crawling, None, sync_start);
+                    let mut progress_cb = make_sync_progress_cb(
+                        app_h.clone(),
+                        Arc::clone(&sync_arc),
+                        sync_start,
+                        SyncPhase::Crawling,
+                        true,
+                    );
+                    crawler::run_crawl_to_staging(
+                        &ctx.db_path,
+                        &ctx.new_policy.roots,
+                        &ctx.new_policy.filters,
+                        |processed| progress_cb(processed, None),
+                    )
+                    .and_then(|()| {
+                        let conn = database::open(&ctx.db_path)
+                            .map_err(|e| format!("Could not open database to swap rebuilt index: {e}"))?;
+                        if let Err(e) = database::swap_staging_table(&conn) {
+                            database::drop_staging_table(&conn);
+                            return Err(format!("Could not swap rebuilt index into place: {e}"));
+                        }
+                        Ok(())
+                    })
+                }
+            }
         };
 
-        if rec_res.is_ok() {
-            // Prune any remaining extension-filtered entries (e.g. if all entries in a root became excluded).
-            prune_filtered_extensions(&ctx.db_path, &ctx.new_policy.filters);
-            if let Ok(mut pol) = active_policy_arc.lock() {
-                *pol = ctx.new_policy.clone();
-            }
+        if job_res.is_ok()
+            && let Ok(mut pol) = active_policy_arc.lock()
+        {
+            *pol = ctx.new_policy.clone();
         }
         let policy_to_run = active_policy_arc
             .lock()
@@ -1052,7 +1163,15 @@ fn reindex_crawler(
             .map(|p| p.clone())
             .unwrap_or(ctx.new_policy);
 
-        // 3. Restart watcher & periodic fallback BEFORE signaling Ready / releasing guard
+        let apps_sync_res = search_engine::apps::sync_apps_at(&ctx.db_path);
+        let total_elapsed_ms = sync_start.elapsed().as_millis() as u64;
+        let sync_error = match (&job_res, &apps_sync_res) {
+            (Ok(()), Ok(_)) => None,
+            (Err(e), _) => Some(e.clone()),
+            (Ok(()), Err(e)) => Some(e.clone()),
+        };
+
+        // 3. Restart watcher & periodic fallback BEFORE signaling Ready / releasing guard.
         start_monitors(
             &ctx.db_path,
             &ctx.ignore_dirs,
@@ -1062,24 +1181,41 @@ fn reindex_crawler(
             &guard_for_monitors,
         );
 
-        if let Ok(mut st) = sync_arc.lock() {
-            st.phase = SyncPhase::Ready;
-        }
-        done_arc.store(true, Ordering::Release);
-
-        let _ = app_h.emit(
-            "sync-complete",
-            SyncCompleteEvent {
-                elapsed_ms: total_elapsed_ms,
-                error: sync_error,
-            },
-        );
+        finish_sync_job(&app_h, &sync_arc, &done_arc, total_elapsed_ms, sync_error);
     });
 
     Ok(())
 }
 
-/// Completely wipe the search index and crawl all roots from scratch.
+/// Run crawler reindex according to current configuration.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+fn reindex_crawler(
+    app: tauri::AppHandle,
+    config: State<'_, AppConfig>,
+    watcher_state: State<'_, WatcherState>,
+    fallback_state: State<'_, FallbackState>,
+    active_policy: State<'_, ActiveIndexPolicy>,
+    reindexing_guard: State<'_, ReindexingGuard>,
+    sync_state: State<'_, SyncState>,
+    crawl_done: State<'_, CrawlDone>,
+    wait_cancel: State<'_, StartupWaitCancel>,
+) -> Result<(), String> {
+    spawn_sync_job(
+        SyncJobKind::Reindex,
+        app,
+        config,
+        watcher_state,
+        fallback_state,
+        active_policy,
+        reindexing_guard,
+        sync_state,
+        crawl_done,
+        wait_cancel,
+    )
+}
+
+/// Crawl all roots into a staging table and swap atomically on success.
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 fn rebuild_index(
@@ -1091,181 +1227,20 @@ fn rebuild_index(
     reindexing_guard: State<'_, ReindexingGuard>,
     sync_state: State<'_, SyncState>,
     crawl_done: State<'_, CrawlDone>,
+    wait_cancel: State<'_, StartupWaitCancel>,
 ) -> Result<(), String> {
-    if reindexing_guard
-        .0
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("A sync or reindex is already in progress. Please wait for it to complete.".to_string());
-    }
-
-    let app_h = app.clone();
-    let config_arc = Arc::clone(&config.0);
-    let watcher_arc = Arc::clone(&watcher_state.0);
-    let fallback_arc = Arc::clone(&fallback_state.0);
-    let active_policy_arc = Arc::clone(&active_policy.0);
-    let guard_arc = Arc::clone(&reindexing_guard.0);
-    let sync_arc = Arc::clone(&sync_state.0);
-    let done_arc = Arc::clone(&crawl_done.0);
-
-    std::thread::spawn(move || {
-        let guard_for_monitors = Arc::clone(&guard_arc);
-        let _scope = ReindexScopeGuard(guard_arc);
-
-        // 1. Pause watcher & fallback loop and release SQLite locks
-        stop_monitors(&watcher_arc, &fallback_arc);
-
-        let ctx = match load_worker_context(&app_h, &config_arc) {
-            Ok(c) => c,
-            Err(err) => {
-                restart_monitors_with_active_policy(
-                    &app_h,
-                    &active_policy_arc,
-                    &watcher_arc,
-                    &fallback_arc,
-                    &guard_for_monitors,
-                );
-                if let Ok(mut st) = sync_arc.lock() {
-                    st.phase = SyncPhase::Ready;
-                }
-                done_arc.store(true, Ordering::Release);
-                let _ = app_h.emit("sync-complete", SyncCompleteEvent {
-                    elapsed_ms: 0,
-                    error: Some(err),
-                });
-                return;
-            }
-        };
-
-        // 2. Verify all configured roots are online/accessible BEFORE wiping existing index.
-        let roots_check: Result<(), String> = if ctx.new_policy.roots.is_empty() {
-            Err("No index roots could be resolved; index rebuild aborted.".to_string())
-        } else if let Some(missing) = ctx.new_policy.roots.iter().find(|r| !r.is_dir()) {
-            Err(format!(
-                "Cannot rebuild index while root \"{}\" is offline or unavailable.",
-                missing.display()
-            ))
-        } else {
-            Ok(())
-        };
-
-        let wipe_res = roots_check.and_then(|()| {
-            database::open(&ctx.db_path)
-                .map_err(|e| format!("Could not open database to clear index: {e}"))
-                .and_then(|conn| {
-                    conn.execute("DELETE FROM files;", [])
-                        .map(|_| ())
-                        .map_err(|e| format!("Could not clear existing index: {e}"))
-                })
-        });
-
-        if let Err(err_msg) = wipe_res {
-            log::error!("[rebuild] {err_msg}");
-            let prior_policy = active_policy_arc
-                .lock()
-                .ok()
-                .map(|p| p.clone())
-                .unwrap_or(ctx.new_policy);
-            start_monitors(
-                &ctx.db_path,
-                &ctx.ignore_dirs,
-                &prior_policy,
-                &watcher_arc,
-                &fallback_arc,
-                &guard_for_monitors,
-            );
-            if let Ok(mut st) = sync_arc.lock() {
-                st.phase = SyncPhase::Ready;
-            }
-            done_arc.store(true, Ordering::Release);
-            let _ = app_h.emit(
-                "sync-complete",
-                SyncCompleteEvent {
-                    elapsed_ms: 0,
-                    error: Some(err_msg),
-                },
-            );
-            return;
-        }
-
-        // Index has been cleared for the new roots/filters; update active policy immediately.
-        if let Ok(mut pol) = active_policy_arc.lock() {
-            *pol = ctx.new_policy.clone();
-        }
-
-        let sync_start = Instant::now();
-        if let Ok(mut st) = sync_arc.lock() {
-            st.phase = SyncPhase::Crawling;
-            st.started_at = Some(sync_start);
-            st.wait_remaining_s = None;
-            st.processed = 0;
-            st.total = None;
-        }
-
-        let _ = app_h.emit(
-            "sync-progress",
-            SyncProgressEvent {
-                phase: SyncPhase::Crawling,
-                processed: 0,
-                total: None,
-                elapsed_ms: 0,
-                wait_remaining_s: None,
-            },
-        );
-        let _ = app_h.emit("index-progress", serde_json::json!({
-            "scanned": 0,
-            "total": None::<u64>,
-        }));
-
-        let mut progress_cb = make_sync_progress_cb(
-            app_h.clone(),
-            Arc::clone(&sync_arc),
-            sync_start,
-            SyncPhase::Crawling,
-            true,
-        );
-        let crawl_res = crawler::run_crawl(
-            &ctx.db_path,
-            &ctx.new_policy.roots,
-            &ctx.new_policy.filters,
-            |processed| progress_cb(processed, None),
-        );
-
-        let apps_sync_res = search_engine::apps::sync_apps_at(&ctx.db_path);
-
-        let total_elapsed_ms = sync_start.elapsed().as_millis() as u64;
-        let sync_error = match (&crawl_res, &apps_sync_res) {
-            (Ok(()), Ok(_)) => None,
-            (Err(e), _) => Some(e.clone()),
-            (Ok(()), Err(e)) => Some(e.clone()),
-        };
-
-        // 3. Restart watcher & periodic fallback on new policy BEFORE signaling Ready / releasing guard
-        start_monitors(
-            &ctx.db_path,
-            &ctx.ignore_dirs,
-            &ctx.new_policy,
-            &watcher_arc,
-            &fallback_arc,
-            &guard_for_monitors,
-        );
-
-        if let Ok(mut st) = sync_arc.lock() {
-            st.phase = SyncPhase::Ready;
-        }
-        done_arc.store(true, Ordering::Release);
-
-        let _ = app_h.emit(
-            "sync-complete",
-            SyncCompleteEvent {
-                elapsed_ms: total_elapsed_ms,
-                error: sync_error,
-            },
-        );
-    });
-
-    Ok(())
+    spawn_sync_job(
+        SyncJobKind::Rebuild,
+        app,
+        config,
+        watcher_state,
+        fallback_state,
+        active_policy,
+        reindexing_guard,
+        sync_state,
+        crawl_done,
+        wait_cancel,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,6 +1277,7 @@ fn main() {
         ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_drag::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(LastShown(last_shown))
         .manage(DragActive(drag_active))
         .plugin(
@@ -1315,7 +1291,9 @@ fn main() {
                         let visible = window.is_visible().unwrap_or(false);
                         let focused = window.is_focused().unwrap_or(true);
                         if visible && focused {
-                            let _ = window.hide();
+                            if let Err(e) = window.hide() {
+                                log::warn!("[main] Could not hide launcher window on hotkey: {e}");
+                            }
                         } else {
                             show_launcher(app);
                         }
@@ -1335,10 +1313,11 @@ fn main() {
             // Register the global hotkey from the config. If another program
             // owns it, log a plain message and keep running.
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
-            if let Err(e) = app.global_shortcut().register(cfg.general.hotkey.as_str()) {
+            let trimmed_hotkey = cfg.general.hotkey.trim();
+            if let Err(e) = app.global_shortcut().register(trimmed_hotkey) {
                 let msg = format!(
                     "Could not register the hotkey \"{}\": {e}. Another program may be using it.",
-                    cfg.general.hotkey
+                    trimmed_hotkey
                 );
                 log::warn!("[main] {msg}");
                 warning.get_or_insert(msg);
@@ -1361,7 +1340,9 @@ fn main() {
                             show_launcher(app);
                         }
                         "settings" => {
-                            let _ = open_settings_window(app.clone());
+                            if let Err(e) = open_settings_window(app.clone()) {
+                                log::warn!("[main] Could not open settings window from tray: {e}");
+                            }
                         }
                         "quit" => {
                             app.exit(0);
@@ -1412,17 +1393,21 @@ fn main() {
             let fallback_state = FallbackState(Arc::new(Mutex::new(None)));
             let active_policy = ActiveIndexPolicy(Arc::new(Mutex::new(startup_policy.clone())));
             let reindexing_guard = ReindexingGuard(Arc::new(AtomicBool::new(false)));
+            let wait_cancel = StartupWaitCancel(Arc::new((Mutex::new(false), Condvar::new())));
             app.manage(watcher_state.clone());
             app.manage(fallback_state.clone());
             app.manage(active_policy.clone());
             app.manage(reindexing_guard.clone());
+            app.manage(wait_cancel.clone());
 
             if let Some(settings_win) = app.get_webview_window("settings") {
                 let win_h = settings_win.clone();
                 settings_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = win_h.hide();
+                        if let Err(e) = win_h.hide() {
+                            log::warn!("[main] Could not hide settings window on close: {e}");
+                        }
                     }
                 });
             }
@@ -1516,26 +1501,26 @@ fn main() {
             let fallback_state_bg = fallback_state.clone();
             let startup_policy_bg = startup_policy;
             let reindexing_guard_bg = Arc::clone(&reindexing_guard.0);
-            reindexing_guard_bg.store(true, Ordering::SeqCst);
+            let wait_cancel_bg = Arc::clone(&wait_cancel.0);
 
             std::thread::spawn(move || {
-                let guard_for_monitors = Arc::clone(&reindexing_guard_bg);
-                let _scope = ReindexScopeGuard(reindexing_guard_bg);
                 let startup_instant = Instant::now();
 
                 // 1. When launched via OS autostart, wait 30 seconds before sync to avoid login disk thrash.
+                //    Do NOT hold `reindexing_guard` during this wait so manual reindex/rebuild can cancel
+                //    the wait and run immediately.
                 if is_autostart_launch {
                     log::info!("[main] Launched via autostart; delaying sync by 30 seconds.");
+                    let (lock, cvar) = &*wait_cancel_bg;
                     for remaining in (1..=30).rev() {
-                        {
-                            if let Ok(mut st) = sync_bg.lock() {
-                                st.phase = SyncPhase::Waiting;
-                                st.wait_remaining_s = Some(remaining);
-                            }
+                        if let Ok(mut st) = sync_bg.lock() {
+                            st.phase = SyncPhase::Waiting;
+                            st.wait_remaining_s = Some(remaining);
                         }
-                        let _ = app_h.emit(
+                        emit_logged(
+                            &app_h,
                             "sync-progress",
-                            SyncProgressEvent {
+                            SyncStatus {
                                 phase: SyncPhase::Waiting,
                                 processed: 0,
                                 total: None,
@@ -1543,9 +1528,35 @@ fn main() {
                                 wait_remaining_s: Some(remaining),
                             },
                         );
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        let guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        if *guard {
+                            log::info!("[main] Startup wait cancelled by manual sync request.");
+                            return;
+                        }
+                        let (guard, _) = match cvar.wait_timeout(guard, Duration::from_secs(1)) {
+                            Ok(res) => res,
+                            Err(_) => return,
+                        };
+                        if *guard {
+                            log::info!("[main] Startup wait cancelled by manual sync request.");
+                            return;
+                        }
                     }
                 }
+
+                // Acquire the guard only for actual sync/crawl work.
+                if reindexing_guard_bg
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    log::info!("[main] Manual sync already running; skipping startup sync.");
+                    return;
+                }
+                let guard_for_monitors = Arc::clone(&reindexing_guard_bg);
+                let _scope = ReindexScopeGuard(reindexing_guard_bg);
 
                 // 2. Run ONE startup sync: crawl if empty, otherwise reconcile.
                 let sync_start = Instant::now();
@@ -1565,9 +1576,10 @@ fn main() {
                     }
                 }
 
-                let _ = app_h.emit(
+                emit_logged(
+                    &app_h,
                     "sync-progress",
-                    SyncProgressEvent {
+                    SyncStatus {
                         phase,
                         processed: 0,
                         total: None,
@@ -1648,7 +1660,8 @@ fn main() {
                 }
                 done_bg.store(true, Ordering::Release);
 
-                let _ = app_h.emit(
+                emit_logged(
+                    &app_h,
                     "sync-complete",
                     SyncCompleteEvent {
                         elapsed_ms: total_elapsed_ms,
@@ -1666,7 +1679,6 @@ fn main() {
             launch_app,
             search_convertible,
             conversion_targets,
-            index_status,
             sync_status,
             take_startup_warning,
             hide_window,
