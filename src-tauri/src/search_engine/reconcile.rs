@@ -33,10 +33,7 @@ fn classify(path: &Path, roots: &[(PathBuf, bool)]) -> Placement {
 }
 
 fn mtime_secs(meta: &std::fs::Metadata) -> Option<i64> {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+    system_time_secs(meta.modified().ok())
 }
 
 fn system_time_secs(t: Option<SystemTime>) -> Option<i64> {
@@ -340,8 +337,10 @@ impl FallbackHandle {
             *stopped = true;
             cvar.notify_all();
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            log::warn!("[reconcile] Fallback thread panicked while stopping.");
         }
     }
 }

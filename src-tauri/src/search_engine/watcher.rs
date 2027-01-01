@@ -115,8 +115,10 @@ pub struct WatcherHandle {
 impl WatcherHandle {
     pub fn stop(&mut self) {
         self.stop_signal.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            log::warn!("[watcher] Watcher thread panicked while stopping.");
         }
     }
 }

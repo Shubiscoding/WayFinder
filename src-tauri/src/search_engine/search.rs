@@ -3,20 +3,21 @@
 // How it works:
 //   1. Prefix matches come from the (is_dir, name_lower) index. Fast, and an
 //      exact name sorts first alphabetically, so it is always fetched.
-//   2. If that gives fewer than MAX_RESULTS, we run a "contains" scan.
-//   3. If still fewer than MAX_RESULTS and query has >= 2 characters, we run
+//   2. If that gives fewer than `max_results`, we run a "contains" scan.
+//   3. If still fewer than `max_results` and query has >= 2 characters, we run
 //      a fuzzy subsequence query scored with `fuzzy-matcher` (SkimMatcherV2).
 //   4. Rust scores candidates (100 exact, 90 no-ext, 80 prefix, 70 word,
 //      60 contains, 1-50 fuzzy) + recency bonus (+5 for <24h, +2 for <7d).
-//   5. Returns the top MAX_RESULTS (5 suggestions).
+//   5. Returns up to `max_results` (clamped to 1..=10).
 
+use crate::search_engine::database::{escape_like, fuzzy_like_pattern};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
-use rusqlite::{params, Connection, Row, ToSql};
+use rusqlite::{Connection, Row, ToSql};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum suggestions shown in the launcher.
-const MAX_RESULTS: usize = 5;
+/// Hard ceiling for launcher suggestions matching config validation.
+const MAX_ALLOWED_RESULTS: usize = 10;
 /// How many prefix candidates to fetch before scoring.
 const PREFIX_FETCH: i64 = 50;
 /// How many "contains" candidates to fetch before scoring.
@@ -34,13 +35,21 @@ pub struct SearchHit {
 }
 
 /// Search for files (is_dir = 0) matching `query`.
-pub fn search_files(conn: &Connection, query: &str) -> Result<Vec<SearchHit>, String> {
-    search_internal(conn, query, false)
+pub fn search_files(
+    conn: &Connection,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<SearchHit>, String> {
+    search_with_filter(conn, query, false, None, max_results)
 }
 
 /// Search for folders (is_dir = 1) matching `query`.
-pub fn search_folders(conn: &Connection, query: &str) -> Result<Vec<SearchHit>, String> {
-    search_internal(conn, query, true)
+pub fn search_folders(
+    conn: &Connection,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<SearchHit>, String> {
+    search_with_filter(conn, query, true, None, max_results)
 }
 
 /// Search for files (is_dir = 0) matching `query` whose extension is in `allowed_exts`.
@@ -48,68 +57,12 @@ pub fn search_convertible(
     conn: &Connection,
     query: &str,
     allowed_exts: &[&str],
+    max_results: usize,
 ) -> Result<Vec<SearchHit>, String> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() || allowed_exts.is_empty() {
+    if allowed_exts.is_empty() {
         return Ok(vec![]);
     }
-
-    let mut candidates = fetch_prefix_convertible(conn, &q, allowed_exts)?;
-
-    // If prefix yields fewer than MAX_RESULTS, scan for substring matches.
-    if candidates.len() < MAX_RESULTS {
-        for extra in fetch_contains_convertible(conn, &q, allowed_exts)? {
-            let already_have = candidates.iter().any(|c| c.path == extra.path);
-            if !already_have {
-                candidates.push(extra);
-            }
-        }
-    }
-
-    // If still fewer than MAX_RESULTS, fetch fuzzy candidates.
-    if candidates.len() < MAX_RESULTS && q.chars().count() >= 2 && q.chars().count() <= 12 {
-        for extra in fetch_fuzzy_convertible(conn, &q, allowed_exts)? {
-            let already_have = candidates.iter().any(|c| c.path == extra.path);
-            if !already_have {
-                candidates.push(extra);
-            }
-        }
-    }
-
-    let fuzzy_engine = SkimMatcherV2::default();
-
-    let mut scored: Vec<(i32, Candidate)> = candidates
-        .into_iter()
-        .filter_map(|c| {
-            let base_score = score_match(&c.name, &q, &fuzzy_engine);
-            if base_score > 0 {
-                let recency = recency_bonus(c.modified_at);
-                Some((base_score + recency, c))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Best score first. On a tie the shorter name wins ("report.docx" before
-    // "report_final_v2_copy.docx").
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.name.len().cmp(&b.1.name.len()))
-    });
-
-    let hits: Vec<SearchHit> = scored
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(_, c)| SearchHit {
-            name: c.name,
-            path: c.path,
-            extension: c.extension,
-            is_dir: c.is_dir,
-        })
-        .collect();
-
-    Ok(hits)
+    search_with_filter(conn, query, false, Some(allowed_exts), max_results)
 }
 
 // --- internal helpers ---
@@ -122,33 +75,38 @@ struct Candidate {
     modified_at: Option<i64>,
 }
 
-fn search_internal(
+fn search_with_filter(
     conn: &Connection,
     query: &str,
     is_dir: bool,
+    allowed_exts: Option<&[&str]>,
+    max_results: usize,
 ) -> Result<Vec<SearchHit>, String> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Ok(vec![]);
     }
+    let limit = max_results.clamp(1, MAX_ALLOWED_RESULTS);
+    let lowered_exts: Vec<String> = allowed_exts
+        .map(|exts| exts.iter().map(|e| e.to_lowercase()).collect())
+        .unwrap_or_default();
+    let ext_filter = allowed_exts.map(|_| lowered_exts.as_slice());
 
-    let mut candidates = fetch_prefix(conn, &q, is_dir)?;
+    let mut candidates = fetch_prefix(conn, &q, is_dir, ext_filter)?;
 
-    // If prefix yields fewer than MAX_RESULTS, scan for substring matches.
-    if candidates.len() < MAX_RESULTS {
-        for extra in fetch_contains(conn, &q, is_dir)? {
-            let already_have = candidates.iter().any(|c| c.path == extra.path);
-            if !already_have {
+    // If prefix yields fewer than `limit`, scan for substring matches.
+    if candidates.len() < limit {
+        for extra in fetch_contains(conn, &q, is_dir, ext_filter)? {
+            if !candidates.iter().any(|c| c.path == extra.path) {
                 candidates.push(extra);
             }
         }
     }
 
-    // If still fewer than MAX_RESULTS, fetch fuzzy candidates.
-    if candidates.len() < MAX_RESULTS && q.chars().count() >= 2 && q.chars().count() <= 12 {
-        for extra in fetch_fuzzy(conn, &q, is_dir)? {
-            let already_have = candidates.iter().any(|c| c.path == extra.path);
-            if !already_have {
+    // If still fewer than `limit`, fetch fuzzy candidates.
+    if candidates.len() < limit && q.chars().count() >= 2 && q.chars().count() <= 12 {
+        for extra in fetch_fuzzy(conn, &q, is_dir, ext_filter)? {
+            if !candidates.iter().any(|c| c.path == extra.path) {
                 candidates.push(extra);
             }
         }
@@ -171,14 +129,11 @@ fn search_internal(
 
     // Best score first. On a tie the shorter name wins ("report.docx" before
     // "report_final_v2_copy.docx").
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.name.len().cmp(&b.1.name.len()))
-    });
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
 
     let hits: Vec<SearchHit> = scored
         .into_iter()
-        .take(MAX_RESULTS)
+        .take(limit)
         .map(|(_, c)| SearchHit {
             name: c.name,
             path: c.path,
@@ -200,10 +155,65 @@ fn row_to_candidate(row: &Row) -> rusqlite::Result<Candidate> {
     })
 }
 
+fn ext_placeholders(count: usize, start_index: usize) -> String {
+    (0..count)
+        .map(|i| format!("?{}", start_index + i))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn collect_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: &[&dyn ToSql],
+    label: &str,
+) -> Result<Vec<Candidate>, String> {
+    let rows = stmt
+        .query_map(params, row_to_candidate)
+        .map_err(|e| format!("Could not run {label}: {e}"))?;
+    let mut found = Vec::new();
+    for row in rows {
+        match row {
+            Ok(c) => found.push(c),
+            Err(e) => log::warn!("[search] Failed reading row in {label}: {e}"),
+        }
+    }
+    Ok(found)
+}
+
 /// Names that START with `q`. Uses the index through a range query:
 /// everything >= "q" and < "q" + the highest possible character.
-fn fetch_prefix(conn: &Connection, q: &str, is_dir: bool) -> Result<Vec<Candidate>, String> {
+fn fetch_prefix(
+    conn: &Connection,
+    q: &str,
+    is_dir: bool,
+    allowed_exts: Option<&[String]>,
+) -> Result<Vec<Candidate>, String> {
     let upper = format!("{q}\u{10FFFF}");
+    let is_dir_flag = is_dir as i64;
+
+    if let Some(exts) = allowed_exts {
+        let in_clause = ext_placeholders(exts.len(), 5);
+        let sql = format!(
+            "SELECT name, path, extension, is_dir, modified_at
+             FROM files
+             WHERE is_dir = ?1 AND LOWER(extension) IN ({in_clause})
+               AND name_lower >= ?2 AND name_lower < ?3
+             ORDER BY length(name_lower), name_lower
+             LIMIT ?4"
+        );
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(4 + exts.len());
+        params.push(&is_dir_flag);
+        params.push(&q);
+        params.push(&upper);
+        params.push(&PREFIX_FETCH);
+        for ext in exts {
+            params.push(ext);
+        }
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Could not prepare the convertible file search: {e}"))?;
+        return collect_rows(&mut stmt, params.as_slice(), "the convertible file search");
+    }
 
     let mut stmt = conn
         .prepare_cached(
@@ -214,47 +224,72 @@ fn fetch_prefix(conn: &Connection, q: &str, is_dir: bool) -> Result<Vec<Candidat
              LIMIT ?4",
         )
         .map_err(|e| format!("Could not prepare the file search: {e}"))?;
-
-    let rows = stmt
-        .query_map(params![is_dir as i64, q, upper, PREFIX_FETCH], row_to_candidate)
-        .map_err(|e| format!("Could not run the file search: {e}"))?;
-
-    let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
-    Ok(found)
+    let params: [&dyn ToSql; 4] = [&is_dir_flag, &q, &upper, &PREFIX_FETCH];
+    collect_rows(&mut stmt, &params, "the file search")
 }
 
 /// Names that CONTAIN `q` anywhere. Slower (scans the table), so it only runs
 /// when the prefix search found too little.
-fn fetch_contains(conn: &Connection, q: &str, is_dir: bool) -> Result<Vec<Candidate>, String> {
+fn fetch_contains(
+    conn: &Connection,
+    q: &str,
+    is_dir: bool,
+    allowed_exts: Option<&[String]>,
+) -> Result<Vec<Candidate>, String> {
     let pattern = format!("%{}%", escape_like(q));
-
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT name, path, extension, is_dir, modified_at
-             FROM files
-             WHERE is_dir = ?1 AND name_lower LIKE ?2 ESCAPE '\\'
-             ORDER BY modified_at DESC
-             LIMIT ?3",
-        )
-        .map_err(|e| format!("Could not prepare the file search: {e}"))?;
-
-    let rows = stmt
-        .query_map(params![is_dir as i64, pattern, CONTAINS_FETCH], row_to_candidate)
-        .map_err(|e| format!("Could not run the file search: {e}"))?;
-
-    let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
-    Ok(found)
+    fetch_like(
+        conn,
+        &pattern,
+        is_dir,
+        CONTAINS_FETCH,
+        allowed_exts,
+        "the file search",
+    )
 }
 
 /// Fetch candidates containing characters of `q` in sequence for fuzzy matching.
-fn fetch_fuzzy(conn: &Connection, q: &str, is_dir: bool) -> Result<Vec<Candidate>, String> {
-    let pattern = format!(
-        "%{}%",
-        q.chars()
-            .map(|c| escape_like(&c.to_string()))
-            .collect::<Vec<_>>()
-            .join("%")
-    );
+fn fetch_fuzzy(
+    conn: &Connection,
+    q: &str,
+    is_dir: bool,
+    allowed_exts: Option<&[String]>,
+) -> Result<Vec<Candidate>, String> {
+    let pattern = fuzzy_like_pattern(q);
+    fetch_like(conn, &pattern, is_dir, FUZZY_FETCH, allowed_exts, "fuzzy search")
+}
+
+fn fetch_like(
+    conn: &Connection,
+    pattern: &str,
+    is_dir: bool,
+    fetch_limit: i64,
+    allowed_exts: Option<&[String]>,
+    label: &str,
+) -> Result<Vec<Candidate>, String> {
+    let is_dir_flag = is_dir as i64;
+
+    if let Some(exts) = allowed_exts {
+        let in_clause = ext_placeholders(exts.len(), 4);
+        let sql = format!(
+            "SELECT name, path, extension, is_dir, modified_at
+             FROM files
+             WHERE is_dir = ?1 AND LOWER(extension) IN ({in_clause})
+               AND name_lower LIKE ?2 ESCAPE '\\'
+             ORDER BY modified_at DESC
+             LIMIT ?3"
+        );
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(3 + exts.len());
+        params.push(&is_dir_flag);
+        params.push(&pattern);
+        params.push(&fetch_limit);
+        for ext in exts {
+            params.push(ext);
+        }
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Could not prepare {label}: {e}"))?;
+        return collect_rows(&mut stmt, params.as_slice(), label);
+    }
 
     let mut stmt = conn
         .prepare_cached(
@@ -264,155 +299,9 @@ fn fetch_fuzzy(conn: &Connection, q: &str, is_dir: bool) -> Result<Vec<Candidate
              ORDER BY modified_at DESC
              LIMIT ?3",
         )
-        .map_err(|e| format!("Could not prepare fuzzy search: {e}"))?;
-
-    let rows = stmt
-        .query_map(params![is_dir as i64, pattern, FUZZY_FETCH], row_to_candidate)
-        .map_err(|e| format!("Could not run fuzzy search: {e}"))?;
-
-    let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
-    Ok(found)
-}
-
-fn ext_placeholders(count: usize, start_index: usize) -> String {
-    (0..count)
-        .map(|i| format!("?{}", start_index + i))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn fetch_prefix_convertible(
-    conn: &Connection,
-    q: &str,
-    allowed_exts: &[&str],
-) -> Result<Vec<Candidate>, String> {
-    if allowed_exts.is_empty() {
-        return Ok(vec![]);
-    }
-    let upper = format!("{q}\u{10FFFF}");
-    let lowered_exts: Vec<String> = allowed_exts.iter().map(|e| e.to_lowercase()).collect();
-    let in_clause = ext_placeholders(lowered_exts.len(), 4);
-
-    let sql = format!(
-        "SELECT name, path, extension, is_dir, modified_at
-         FROM files
-         WHERE is_dir = 0 AND LOWER(extension) IN ({in_clause})
-           AND name_lower >= ?1 AND name_lower < ?2
-         ORDER BY length(name_lower), name_lower
-         LIMIT ?3"
-    );
-
-    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(3 + lowered_exts.len());
-    params.push(&q);
-    params.push(&upper);
-    params.push(&PREFIX_FETCH);
-    for ext in &lowered_exts {
-        params.push(ext);
-    }
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("Could not prepare the convertible file search: {e}"))?;
-
-    let rows = stmt
-        .query_map(params.as_slice(), row_to_candidate)
-        .map_err(|e| format!("Could not run the convertible file search: {e}"))?;
-
-    let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
-    Ok(found)
-}
-
-fn fetch_contains_convertible(
-    conn: &Connection,
-    q: &str,
-    allowed_exts: &[&str],
-) -> Result<Vec<Candidate>, String> {
-    if allowed_exts.is_empty() {
-        return Ok(vec![]);
-    }
-    let pattern = format!("%{}%", escape_like(q));
-    let lowered_exts: Vec<String> = allowed_exts.iter().map(|e| e.to_lowercase()).collect();
-    let in_clause = ext_placeholders(lowered_exts.len(), 3);
-
-    let sql = format!(
-        "SELECT name, path, extension, is_dir, modified_at
-         FROM files
-         WHERE is_dir = 0 AND LOWER(extension) IN ({in_clause})
-           AND name_lower LIKE ?1 ESCAPE '\\'
-         ORDER BY modified_at DESC
-         LIMIT ?2"
-    );
-
-    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(2 + lowered_exts.len());
-    params.push(&pattern);
-    params.push(&CONTAINS_FETCH);
-    for ext in &lowered_exts {
-        params.push(ext);
-    }
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("Could not prepare the convertible file search: {e}"))?;
-
-    let rows = stmt
-        .query_map(params.as_slice(), row_to_candidate)
-        .map_err(|e| format!("Could not run the convertible file search: {e}"))?;
-
-    let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
-    Ok(found)
-}
-
-fn fetch_fuzzy_convertible(
-    conn: &Connection,
-    q: &str,
-    allowed_exts: &[&str],
-) -> Result<Vec<Candidate>, String> {
-    if allowed_exts.is_empty() {
-        return Ok(vec![]);
-    }
-    let pattern = format!(
-        "%{}%",
-        q.chars()
-            .map(|c| escape_like(&c.to_string()))
-            .collect::<Vec<_>>()
-            .join("%")
-    );
-    let lowered_exts: Vec<String> = allowed_exts.iter().map(|e| e.to_lowercase()).collect();
-    let in_clause = ext_placeholders(lowered_exts.len(), 3);
-
-    let sql = format!(
-        "SELECT name, path, extension, is_dir, modified_at
-         FROM files
-         WHERE is_dir = 0 AND LOWER(extension) IN ({in_clause})
-           AND name_lower LIKE ?1 ESCAPE '\\'
-         ORDER BY modified_at DESC
-         LIMIT ?2"
-    );
-
-    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(2 + lowered_exts.len());
-    params.push(&pattern);
-    params.push(&FUZZY_FETCH);
-    for ext in &lowered_exts {
-        params.push(ext);
-    }
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("Could not prepare fuzzy search: {e}"))?;
-
-    let rows = stmt
-        .query_map(params.as_slice(), row_to_candidate)
-        .map_err(|e| format!("Could not run fuzzy search: {e}"))?;
-
-    let found: Vec<Candidate> = rows.filter_map(|r| r.ok()).collect();
-    Ok(found)
-}
-
-/// Make `%`, `_` and `\` in the user's text match literally in a LIKE query.
-fn escape_like(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+        .map_err(|e| format!("Could not prepare {label}: {e}"))?;
+    let params: [&dyn ToSql; 3] = [&is_dir_flag, &pattern, &fetch_limit];
+    collect_rows(&mut stmt, &params, label)
 }
 
 /// Assign a score to a candidate name against the query.
@@ -484,8 +373,7 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
 
-    #[test]
-    fn test_search_convertible_filters_extensions() {
+    fn setup_files_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE files (
@@ -500,8 +388,14 @@ mod tests {
                 modified_at INTEGER
             );
             CREATE INDEX idx_files_kind_name ON files (is_dir, name_lower);"
-        ).unwrap();
+        )
+        .unwrap();
+        conn
+    }
 
+    #[test]
+    fn test_search_convertible_filters_extensions() {
+        let conn = setup_files_db();
         conn.execute(
             "INSERT INTO files (name, name_lower, path, extension, is_dir) VALUES
              ('Lemon.jfif', 'lemon.jfif', 'C:/Pictures/Lemon.jfif', 'jfif', 0),
@@ -510,10 +404,11 @@ mod tests {
              ('Orange.png', 'orange.png', 'C:/Pictures/Orange.png', 'png', 0),
              ('Folder Lemon', 'folder lemon', 'C:/Folder Lemon', NULL, 1);",
             [],
-        ).unwrap();
+        )
+        .unwrap();
 
         let allowed = &["png", "jfif", "jpg"];
-        let hits = search_convertible(&conn, "lem", allowed).unwrap();
+        let hits = search_convertible(&conn, "lem", allowed, 8).unwrap();
 
         assert_eq!(hits.len(), 2);
         let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
@@ -525,38 +420,43 @@ mod tests {
 
     #[test]
     fn test_search_convertible_binds_extensions_safely() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE files (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                name        TEXT NOT NULL,
-                name_lower  TEXT NOT NULL,
-                path        TEXT NOT NULL UNIQUE,
-                parent      TEXT,
-                extension   TEXT,
-                is_dir      INTEGER NOT NULL DEFAULT 0,
-                created_at  INTEGER,
-                modified_at INTEGER
-            );
-            CREATE INDEX idx_files_kind_name ON files (is_dir, name_lower);"
-        ).unwrap();
-
+        let conn = setup_files_db();
         conn.execute(
             "INSERT INTO files (name, name_lower, path, extension, is_dir) VALUES
              ('my_lemon.PNG', 'my_lemon.png', 'C:/Pictures/my_lemon.PNG', 'PNG', 0),
              ('l_m_n.jpg', 'l_m_n.jpg', 'C:/Pictures/l_m_n.jpg', 'jpg', 0),
              ('Lemon.txt', 'lemon.txt', 'C:/Documents/Lemon.txt', 'txt', 0);",
             [],
-        ).unwrap();
+        )
+        .unwrap();
 
         // Uppercase extension + injection-like extension string must be bound safely.
         let allowed = &["PNG", "JPG", "txt' OR '1'='1"];
         // Exercises prefix, contains ("my_lemon"), and fuzzy ("lmn" -> "l_m_n") paths.
-        let hits = search_convertible(&conn, "lmn", allowed).unwrap();
+        let hits = search_convertible(&conn, "lmn", allowed, 8).unwrap();
         assert_eq!(hits.len(), 2);
         let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
         assert!(names.contains(&"my_lemon.PNG"));
         assert!(names.contains(&"l_m_n.jpg"));
         assert!(!names.contains(&"Lemon.txt"));
+    }
+
+    #[test]
+    fn test_search_respects_max_results_and_caps_at_10() {
+        let conn = setup_files_db();
+        for i in 0..15 {
+            let name = format!("report_{i:02}.txt");
+            conn.execute(
+                "INSERT INTO files (name, name_lower, path, extension, is_dir)
+                 VALUES (?1, ?2, ?3, 'txt', 0)",
+                rusqlite::params![name, name.to_lowercase(), format!("C:/Docs/{name}")],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(search_files(&conn, "report", 3).unwrap().len(), 3);
+        assert_eq!(search_files(&conn, "report", 10).unwrap().len(), 10);
+        // Values above the hard ceiling are clamped to 10.
+        assert_eq!(search_files(&conn, "report", 25).unwrap().len(), 10);
     }
 }
