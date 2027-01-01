@@ -413,9 +413,11 @@ fn run_cheap_fallback(db_path: &Path, roots: &[PathBuf], filters: &Filters) {
             .unwrap_or_default()
     };
 
+    let mut seen_folders: HashSet<String> = HashSet::with_capacity(folders.len());
     let mut tx = BatchTx::new(&conn);
     let mut err_log = RateLimitedLog::new(Duration::from_secs(5));
     for (folder_str, stored_mod) in folders {
+        seen_folders.insert(paths::path_key(&folder_str));
         let folder = Path::new(&folder_str);
 
         match classify(folder, &live) {
@@ -466,6 +468,29 @@ fn run_cheap_fallback(db_path: &Path, roots: &[PathBuf], filters: &Filters) {
             ),
         }
     }
+
+    // Configured roots are not stored as rows in `files` (depth == 0 is skipped
+    // during crawl), so check each live root directly for added/removed children.
+    for (root, is_live) in &live {
+        if !*is_live {
+            continue;
+        }
+        let root_str = paths::normalize_path(&root.to_string_lossy());
+        if !seen_folders.insert(paths::path_key(&root_str)) {
+            continue;
+        }
+        if let Err(e) = crawler::path_metadata(root, filters.follow_symlinks) {
+            if e.kind() != ErrorKind::NotFound {
+                err_log.log_error(
+                    "reconcile",
+                    &format!("Could not stat root {root_str}: {e}"),
+                );
+            }
+            continue;
+        }
+        sync_folder(&mut tx, root, &root_str, roots, filters, &mut err_log);
+    }
+
     tx.finish();
 }
 
@@ -899,6 +924,56 @@ mod tests {
             .expect("junction row should remain indexed");
         assert_eq!(j_is_dir, 1, "junction must stay is_dir = 1 when follow_symlinks is true");
         assert!(database::is_indexed(&conn, &junction.join("inside.txt").to_string_lossy()));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fallback_check_reconciles_root_direct_children() {
+        let base = std::env::temp_dir().join(format!("wf_test_rec_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let existing = root.join("existing.txt");
+        fs::write(&existing, "old").unwrap();
+
+        let db_path = base.join("rec_root.db");
+        let conn = database::open(&db_path).unwrap();
+        database::create_table(&conn).unwrap();
+        drop(conn);
+
+        let filters = Filters::default();
+        crawler::run_crawl(&db_path, std::slice::from_ref(&root), &filters, |_| {}).unwrap();
+
+        // Mutate direct children of root without watcher running.
+        fs::remove_file(&existing).unwrap();
+        let added = root.join("added.txt");
+        fs::write(&added, "new").unwrap();
+        let new_sub = root.join("new_sub");
+        fs::create_dir_all(&new_sub).unwrap();
+        let nested = new_sub.join("nested.txt");
+        fs::write(&nested, "nested").unwrap();
+
+        run_fallback_check(&db_path, std::slice::from_ref(&root), &filters);
+
+        let conn = database::open(&db_path).unwrap();
+        assert!(
+            !database::is_indexed(&conn, &existing.to_string_lossy()),
+            "deleted direct child of root should be purged by fallback check"
+        );
+        assert!(
+            database::is_indexed(&conn, &added.to_string_lossy()),
+            "added direct child of root should be indexed by fallback check"
+        );
+        assert!(
+            database::is_indexed(&conn, &new_sub.to_string_lossy()),
+            "added directory directly under root should be indexed by fallback check"
+        );
+        assert!(
+            database::is_indexed(&conn, &nested.to_string_lossy()),
+            "file inside newly added directory under root should be indexed by fallback check"
+        );
 
         drop(conn);
         let _ = fs::remove_dir_all(&base);
