@@ -105,15 +105,37 @@ fn parent_of(path: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
-/// Insert one entry. Duplicate paths are ignored.
+/// Insert one entry into `files`. Duplicate paths are ignored.
 /// `prepare_cached` reuses the compiled statement, which matters when the
 /// crawler inserts hundreds of thousands of rows.
 pub fn insert_entry(conn: &Connection, entry: &FileEntry) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "INSERT OR IGNORE INTO files
-            (name, name_lower, path, parent, extension, is_dir, created_at, modified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
+    insert_entry_into(conn, "files", entry)
+}
+
+/// Insert one entry into the staging table `files_staging` for atomic rebuilds.
+pub fn insert_staging_entry(conn: &Connection, entry: &FileEntry) -> Result<()> {
+    insert_entry_into(conn, "files_staging", entry)
+}
+
+fn insert_entry_into(conn: &Connection, table: &str, entry: &FileEntry) -> Result<()> {
+    let sql = match table {
+        "files" => {
+            "INSERT OR IGNORE INTO files
+                (name, name_lower, path, parent, extension, is_dir, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        }
+        "files_staging" => {
+            "INSERT OR IGNORE INTO files_staging
+                (name, name_lower, path, parent, extension, is_dir, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        }
+        other => {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "Unsupported files table: {other}"
+            )));
+        }
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
     stmt.execute(params![
         &entry.name,
         entry.name.to_lowercase(),
@@ -125,6 +147,50 @@ pub fn insert_entry(conn: &Connection, entry: &FileEntry) -> Result<()> {
         unix_secs(entry.modified_at),
     ])?;
     Ok(())
+}
+
+/// Create (or reset) the `files_staging` table matching the `files` schema.
+pub fn create_staging_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS files_staging;
+         CREATE TABLE files_staging (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             name        TEXT NOT NULL,
+             name_lower  TEXT NOT NULL,
+             path        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+             parent      TEXT COLLATE NOCASE,
+             extension   TEXT,
+             is_dir      INTEGER NOT NULL DEFAULT 0,
+             created_at  INTEGER,
+             modified_at INTEGER
+         );",
+    )
+}
+
+/// Atomically replace `files` with `files_staging` inside one short transaction
+/// and recreate the `files` indexes.
+pub fn swap_staging_table(conn: &Connection) -> Result<()> {
+    begin_immediate(conn)?;
+    let res = conn.execute_batch(
+        "DROP TABLE IF EXISTS files_old;
+         ALTER TABLE files RENAME TO files_old;
+         ALTER TABLE files_staging RENAME TO files;
+         DROP TABLE files_old;
+         CREATE INDEX IF NOT EXISTS idx_files_kind_name ON files (is_dir, name_lower);
+         CREATE INDEX IF NOT EXISTS idx_files_parent ON files (parent);",
+    );
+    if let Err(e) = res {
+        rollback_tx(conn);
+        return Err(e);
+    }
+    commit_or_rollback_res(conn, 0)
+}
+
+/// Best-effort cleanup of `files_staging` after a failed rebuild.
+pub fn drop_staging_table(conn: &Connection) {
+    if let Err(e) = conn.execute_batch("DROP TABLE IF EXISTS files_staging;") {
+        log::warn!("[database] Could not drop files_staging table: {e}");
+    }
 }
 
 /// Delete every row whose path is in `paths` (used by startup reconcile, Phase 5).
@@ -211,6 +277,17 @@ pub fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Build a SQLite `LIKE` pattern matching characters of `q` in order (e.g. `"abc"` -> `"%a%b%c%"`).
+pub fn fuzzy_like_pattern(q: &str) -> String {
+    format!(
+        "%{}%",
+        q.chars()
+            .map(|c| escape_like(&c.to_string()))
+            .collect::<Vec<_>>()
+            .join("%")
+    )
+}
+
 /// True if `path` already has a row.
 pub fn is_indexed(conn: &Connection, path: &str) -> bool {
     let norm = paths::normalize_path(path);
@@ -223,14 +300,33 @@ pub fn is_indexed(conn: &Connection, path: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Paths of the direct children of `folder` (empty set on any error).
+/// Paths of the direct children of `folder` (empty set on any error, with failures logged).
 pub fn children_of(conn: &Connection, folder: &str) -> HashSet<String> {
     let norm = paths::normalize_path(folder);
     let mut out = HashSet::new();
-    if let Ok(mut stmt) = conn.prepare_cached("SELECT path FROM files WHERE parent = ?1") {
-        let _ = stmt.query_map([norm.as_str()], |r| r.get::<_, String>(0)).map(|rows| {
-            out.extend(rows.flatten());
-        });
+    let mut stmt = match conn.prepare_cached("SELECT path FROM files WHERE parent = ?1") {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("[database] Could not prepare children_of query for {norm}: {e}");
+            return out;
+        }
+    };
+    match stmt.query_map([norm.as_str()], |r| r.get::<_, String>(0)) {
+        Ok(rows) => {
+            for row in rows {
+                match row {
+                    Ok(p) => {
+                        out.insert(p);
+                    }
+                    Err(e) => {
+                        log::warn!("[database] Failed reading child row for {norm}: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("[database] children_of query failed for {norm}: {e}");
+        }
     }
     out
 }
@@ -278,7 +374,9 @@ fn begin_tx(conn: &Connection) -> bool {
 }
 
 fn commit_or_rollback(conn: &Connection, pending: u32) {
-    let _ = commit_or_rollback_res(conn, pending);
+    if let Err(e) = commit_or_rollback_res(conn, pending) {
+        log::debug!("[database] Batch commit ended with error after rollback: {e}");
+    }
 }
 
 /// Rate-limits repeated error logs so a storm cannot flood the log file.

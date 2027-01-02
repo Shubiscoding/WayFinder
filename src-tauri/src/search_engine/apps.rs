@@ -9,7 +9,7 @@
 //  • Launch apps safely via ShellExecuteW (no cmd, no path from frontend).
 
 use crate::search_engine::crawler;
-use crate::search_engine::database::{self, escape_like};
+use crate::search_engine::database::{self, escape_like, fuzzy_like_pattern};
 use crate::search_engine::paths;
 use crate::search_engine::search::score_match;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use walkdir::WalkDir;
 
-/// Maximum app suggestions shown in the launcher.
-const MAX_APP_RESULTS: usize = 5;
+/// Hard ceiling for app suggestions matching config validation.
+const MAX_ALLOWED_APP_RESULTS: usize = 10;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AppHit {
@@ -284,8 +284,13 @@ fn row_to_app(row: &Row) -> rusqlite::Result<AppCandidate> {
 
 /// Search for installed applications matching `query`.
 /// An empty query returns the most used apps (if usage data exists).
-pub fn search_apps(conn: &Connection, query: &str) -> Result<Vec<AppHit>, String> {
+pub fn search_apps(
+    conn: &Connection,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<AppHit>, String> {
     let q = query.trim().to_lowercase();
+    let limit = max_results.clamp(1, MAX_ALLOWED_APP_RESULTS);
 
     if q.is_empty() {
         // Empty query shows the most used apps (if usage data exists)
@@ -300,7 +305,7 @@ pub fn search_apps(conn: &Connection, query: &str) -> Result<Vec<AppHit>, String
             .map_err(|e| format!("Could not prepare app search: {e}"))?;
 
         let rows = stmt
-            .query_map(params![MAX_APP_RESULTS as i64], row_to_app)
+            .query_map(params![limit as i64], row_to_app)
             .map_err(|e| format!("Could not query apps: {e}"))?;
 
         let hits: Vec<AppHit> = rows
@@ -334,8 +339,8 @@ pub fn search_apps(conn: &Connection, query: &str) -> Result<Vec<AppHit>, String
         .filter_map(|r| r.ok())
         .collect();
 
-    // 2. Substring query if fewer than MAX_APP_RESULTS
-    if candidates.len() < MAX_APP_RESULTS {
+    // 2. Substring query if fewer than `limit`
+    if candidates.len() < limit {
         let pattern = format!("%{}%", escape_like(&q));
         let mut stmt = conn
             .prepare_cached(
@@ -358,15 +363,9 @@ pub fn search_apps(conn: &Connection, query: &str) -> Result<Vec<AppHit>, String
         }
     }
 
-    // 3. Fuzzy query if still fewer than MAX_APP_RESULTS and query length >= 2
-    if candidates.len() < MAX_APP_RESULTS && q.chars().count() >= 2 && q.chars().count() <= 12 {
-        let pattern = format!(
-            "%{}%",
-            q.chars()
-                .map(|c| escape_like(&c.to_string()))
-                .collect::<Vec<_>>()
-                .join("%")
-        );
+    // 3. Fuzzy query if still fewer than `limit` and query length >= 2
+    if candidates.len() < limit && q.chars().count() >= 2 && q.chars().count() <= 12 {
+        let pattern = fuzzy_like_pattern(&q);
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, name, path, usage_count
@@ -413,7 +412,7 @@ pub fn search_apps(conn: &Connection, query: &str) -> Result<Vec<AppHit>, String
 
     let hits: Vec<AppHit> = scored
         .into_iter()
-        .take(MAX_APP_RESULTS)
+        .take(limit)
         .map(|(_, c)| AppHit {
             id: c.id,
             name: c.name,
@@ -534,7 +533,7 @@ mod tests {
         assert_eq!(inserted, 2);
 
         // Test search
-        let hits = search_apps(&conn, "code").unwrap();
+        let hits = search_apps(&conn, "code", 8).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "Code Editor");
 
@@ -552,13 +551,13 @@ mod tests {
         record_app_usage(&conn, app_id).unwrap();
 
         // Empty query search should now return Code Editor as most used
-        let empty_hits = search_apps(&conn, "").unwrap();
+        let empty_hits = search_apps(&conn, "", 8).unwrap();
         assert_eq!(empty_hits.len(), 1);
         assert_eq!(empty_hits[0].name, "Code Editor");
         assert_eq!(empty_hits[0].usage_count, 2);
 
         // Fuzzy search ("clcltr" -> "Calculator")
-        let fuzzy_hits = search_apps(&conn, "clctr").unwrap();
+        let fuzzy_hits = search_apps(&conn, "clctr", 8).unwrap();
         assert_eq!(fuzzy_hits.len(), 1);
         assert_eq!(fuzzy_hits[0].name, "Calculator");
 
@@ -569,7 +568,7 @@ mod tests {
         let resynced = sync_apps_from_dirs(&conn, &[user_apps.clone(), sys_apps.clone()]).unwrap();
         assert_eq!(resynced, 1);
 
-        let after_hits = search_apps(&conn, "").unwrap();
+        let after_hits = search_apps(&conn, "", 8).unwrap();
         assert_eq!(after_hits.len(), 1);
         assert_eq!(after_hits[0].name, "Code Editor");
         assert_eq!(after_hits[0].usage_count, 2);
@@ -577,7 +576,7 @@ mod tests {
             after_hits[0].path,
             paths::normalize_path(&sys_apps.join("Code Editor.lnk").to_string_lossy())
         );
-        assert!(search_apps(&conn, "Calculator").unwrap().is_empty());
+        assert!(search_apps(&conn, "Calculator", 8).unwrap().is_empty());
 
         // Broken/missing shortcut on disk returns a plain-English error
         let _ = fs::remove_file(sys_apps.join("Code Editor.lnk"));
@@ -601,19 +600,19 @@ mod tests {
         crate::search_engine::database::create_table(&conn).unwrap();
 
         sync_apps_from_dirs(&conn, std::slice::from_ref(&apps_dir)).unwrap();
-        let hits = search_apps(&conn, "KeepApp").unwrap();
+        let hits = search_apps(&conn, "KeepApp", 8).unwrap();
         assert_eq!(hits.len(), 1);
         record_app_usage(&conn, hits[0].id).unwrap();
 
         // Empty directory list must delete nothing.
         sync_apps_from_dirs(&conn, &[]).unwrap();
-        let after_empty = search_apps(&conn, "KeepApp").unwrap();
+        let after_empty = search_apps(&conn, "KeepApp", 8).unwrap();
         assert_eq!(after_empty.len(), 1);
         assert_eq!(after_empty[0].usage_count, 1);
 
         // Missing / incomplete directory scan must delete nothing.
         sync_apps_from_dirs(&conn, std::slice::from_ref(&missing_dir)).unwrap();
-        let after_missing = search_apps(&conn, "KeepApp").unwrap();
+        let after_missing = search_apps(&conn, "KeepApp", 8).unwrap();
         assert_eq!(after_missing.len(), 1);
         assert_eq!(after_missing[0].usage_count, 1);
 

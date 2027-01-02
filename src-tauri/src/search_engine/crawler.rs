@@ -200,7 +200,7 @@ impl Filters {
         if !is_dir && self.is_file_extension_skipped(path) {
             return true;
         }
-        if !self.include_hidden && is_hidden_in_roots(path, roots) {
+        if !self.include_hidden && is_hidden_in_roots(path, roots, self.follow_symlinks) {
             return true;
         }
         false
@@ -260,16 +260,28 @@ pub fn is_hidden(entry: &walkdir::DirEntry) -> bool {
     false
 }
 
-/// Returns true if the path itself is marked hidden on Windows (never follows symlinks/junctions).
-pub fn is_path_hidden(path: &Path) -> bool {
+/// Fetch metadata following symlinks/junctions only when `follow_symlinks` is true,
+/// matching `WalkDir::follow_links(follow_symlinks)`.
+pub fn path_metadata(path: &Path, follow_symlinks: bool) -> std::io::Result<std::fs::Metadata> {
+    if follow_symlinks {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    }
+}
+
+/// Returns true if the path itself is marked hidden on Windows.
+/// Follows symlinks/junctions only when `follow_symlinks` is true.
+pub fn is_path_hidden(path: &Path, follow_symlinks: bool) -> bool {
     #[cfg(windows)]
     {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if let Ok(meta) = path_metadata(path, follow_symlinks) {
             return meta.file_attributes() & 0x2 != 0;
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = follow_symlinks;
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             return name.starts_with('.');
         }
@@ -278,15 +290,15 @@ pub fn is_path_hidden(path: &Path) -> bool {
 }
 
 /// True if `path` or any component below its root is hidden, checking top-down
-/// from the root and stopping at the first hidden component (using `symlink_metadata`).
-pub fn is_hidden_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+/// from the root and stopping at the first hidden component.
+pub fn is_hidden_in_roots(path: &Path, roots: &[PathBuf], follow_symlinks: bool) -> bool {
     let Some((norm_root, rel_comps)) = relative_components_ci(path, roots) else {
-        return is_path_hidden(path);
+        return is_path_hidden(path, follow_symlinks);
     };
     let mut cur = norm_root;
     for comp in rel_comps {
         cur.push(comp);
-        if is_path_hidden(&cur) {
+        if is_path_hidden(&cur, follow_symlinks) {
             return true;
         }
     }
@@ -344,7 +356,7 @@ pub fn index_tree(tx: &mut BatchTx, start: &Path, roots: &[PathBuf], filters: &F
     n
 }
 
-/// Walk `roots`, inserting every visible file and directory into the database.
+/// Walk `roots`, inserting every visible file and directory into `files`.
 /// All inserts are wrapped in batch transactions for performance.
 ///
 /// Periodically reports the number of inserted files via `on_progress`.
@@ -353,6 +365,34 @@ pub fn run_crawl<F>(
     db_path: &Path,
     roots: &[PathBuf],
     filters: &Filters,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64),
+{
+    run_crawl_into(db_path, roots, filters, false, on_progress)
+}
+
+/// Walk `roots`, inserting every visible file and directory into `files_staging`.
+/// On success the caller atomically swaps `files_staging` into `files`; on error
+/// the staging table is dropped and the live `files` table remains untouched.
+pub fn run_crawl_to_staging<F>(
+    db_path: &Path,
+    roots: &[PathBuf],
+    filters: &Filters,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64),
+{
+    run_crawl_into(db_path, roots, filters, true, on_progress)
+}
+
+fn run_crawl_into<F>(
+    db_path: &Path,
+    roots: &[PathBuf],
+    filters: &Filters,
+    use_staging: bool,
     mut on_progress: F,
 ) -> Result<(), String>
 where
@@ -367,6 +407,11 @@ where
     // would lock out every search until the crawl finished (the freeze).
     let conn = database::open(db_path)
         .map_err(|e| format!("Could not open the index database: {e}"))?;
+
+    if use_staging {
+        database::create_staging_table(&conn)
+            .map_err(|e| format!("Could not prepare staging table for rebuild: {e}"))?;
+    }
 
     let mut tx = BatchTx::new(&conn);
     let mut count: u64 = 0;
@@ -384,6 +429,9 @@ where
                 Err(e) => {
                     if e.depth() == 0 {
                         tx.finish();
+                        if use_staging {
+                            database::drop_staging_table(&conn);
+                        }
                         return Err(format!(
                             "Could not scan configured root \"{}\": {e}",
                             root.display()
@@ -427,7 +475,13 @@ where
                 modified_at,
             );
 
-            if let Err(e) = database::insert_entry(tx.write_conn(), &file_entry) {
+            let insert_res = if use_staging {
+                database::insert_staging_entry(tx.write_conn(), &file_entry)
+            } else {
+                database::insert_entry(tx.write_conn(), &file_entry)
+            };
+
+            if let Err(e) = insert_res {
                 log::error!("[crawler] Insert error: {e}");
             } else {
                 tx.tick();

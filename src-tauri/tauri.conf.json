@@ -15,7 +15,7 @@
       {
         "label": "main",
         "title": "WayFinder",
-        "width": 720,
+        "width": 640,
         "height": 560,
         "center": true,
         "decorations": false,

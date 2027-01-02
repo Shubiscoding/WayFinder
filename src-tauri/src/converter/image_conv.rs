@@ -17,13 +17,6 @@ fn flatten_on_white(img: &DynamicImage) -> RgbImage {
 }
 
 pub fn convert_image(source: &Path, destination: &Path) -> Result<(), String> {
-    if !source.exists() {
-        return Err(format!(
-            "Source file \"{}\" does not exist. Check that the file was not moved or deleted.",
-            source.display()
-        ));
-    }
-
     let img = image::open(source).map_err(|e| {
         format!(
             "Could not read image \"{}\": {e}. Check that the file is a valid image and not corrupted.",
@@ -49,12 +42,6 @@ pub fn convert_image(source: &Path, destination: &Path) -> Result<(), String> {
             ));
         }
     };
-
-    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!("Could not create folder \"{}\": {e}. Check folder permissions.", parent.display())
-        })?;
-    }
 
     // Hand each encoder a colour type it actually supports.
     let prepared = match format {
